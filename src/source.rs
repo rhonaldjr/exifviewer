@@ -503,7 +503,7 @@ mod tests {
         let names = assert_same_results(&data, &file, FileFormat::TiffRaw);
         assert!(names.iter().any(|n| n.contains("Test1")), "{names:?}");
         // The EXIF parser only gets the metadata part.
-        let end = crate::preview::tiff::metadata_extent(&file).unwrap();
+        let end = crate::preview::tiff::metadata_copy(&file).unwrap().len();
         assert!(end < 4 * MB, "metadata ends at {end}");
     }
 

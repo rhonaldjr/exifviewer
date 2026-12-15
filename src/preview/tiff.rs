@@ -223,11 +223,22 @@ pub fn plan(data: &[u8]) -> Plan {
     }
 }
 
-/// End of the last metadata byte (IFD tables and tag values) in a TIFF
-/// file. An EXIF parser only needs `data[..end]`, which for a RAW file is
-/// usually a few MB out of tens or hundreds.
-pub fn metadata_extent(data: &[u8]) -> Option<usize> {
-    plan(data).meta.iter().map(|r| r.end).max()
+/// A copy of `data` holding only its metadata (IFD tables and tag values)
+/// at their original offsets, zero elsewhere, up to the last metadata
+/// byte. The zeroed buffer is allocated lazily by the system, so only the
+/// metadata takes memory, even when the IFDs sit at the end of a large file.
+pub fn metadata_copy(data: &[u8]) -> Option<Vec<u8>> {
+    let meta = plan(data).meta;
+    let end = meta.iter().map(|r| r.end).max()?.min(data.len());
+    if end < 8 {
+        return None;
+    }
+    let mut out = vec![0u8; end];
+    for r in meta {
+        let r = r.start.min(end)..r.end.min(end);
+        out[r.clone()].copy_from_slice(&data[r]);
+    }
+    Some(out)
 }
 
 fn walk(data: &Bytes) -> Found {

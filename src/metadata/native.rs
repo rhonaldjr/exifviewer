@@ -49,7 +49,7 @@ pub fn read(data: &[u8], format: FileFormat) -> Result<NativeOutput, String> {
             if data.len() < 8 {
                 return Err("File is too short to be a RAW image".into());
             }
-            let mut buf = tiff_metadata(data).to_vec();
+            let mut buf = tiff_metadata(data);
             // Replace the vendor magic with the standard TIFF magic number 42.
             if buf.starts_with(b"II") {
                 buf[2..4].copy_from_slice(&[0x2A, 0x00]);
@@ -61,11 +61,12 @@ pub fn read(data: &[u8], format: FileFormat) -> Result<NativeOutput, String> {
             }
         }
         FileFormat::Cr3 => read_cr3(data, &mut out, &mut gps)?,
+        FileFormat::Tiff | FileFormat::TiffRaw => {
+            if let Some(exif) = parse(Source::Tiff(tiff_metadata(data)), &mut out.warnings)? {
+                collect(&exif, None, &mut out, &mut gps);
+            }
+        }
         _ => {
-            let data = match format {
-                FileFormat::Tiff | FileFormat::TiffRaw => tiff_metadata(data),
-                _ => data,
-            };
             if let Some(exif) = parse(Source::Container(data), &mut out.warnings)? {
                 collect(&exif, None, &mut out, &mut gps);
             }
@@ -75,14 +76,11 @@ pub fn read(data: &[u8], format: FileFormat) -> Result<NativeOutput, String> {
     Ok(out)
 }
 
-/// The part of a TIFF-based file that holds its metadata. The EXIF parser
-/// copies its whole input, and the rest of a RAW file is image data (which
-/// may not even have been read, see [`crate::source`]).
-fn tiff_metadata(data: &[u8]) -> &[u8] {
-    match crate::preview::tiff::metadata_extent(data) {
-        Some(end) if end >= 8 => &data[..end.min(data.len())],
-        _ => data,
-    }
+/// The metadata of a TIFF-based file, for the EXIF parser (which needs an
+/// owned buffer). The rest of a RAW file is image data, which may not even
+/// have been read (see [`crate::source`]) and is left out of the copy.
+fn tiff_metadata(data: &[u8]) -> Vec<u8> {
+    crate::preview::tiff::metadata_copy(data).unwrap_or_else(|| data.to_vec())
 }
 
 enum Source<'a> {
