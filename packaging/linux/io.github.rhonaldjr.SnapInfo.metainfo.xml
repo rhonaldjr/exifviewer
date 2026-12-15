@@ -33,4 +33,20 @@
   <provides>
     <binary>snapinfo</binary>
   </provides>
+  <releases>
+    <release version="0.2.0" date="2026-12-15">
+      <description>
+        <p>Photo library: every photo you open is remembered, with a thumbnail grid by folder,
+          background refresh that notices new and missing photos, and filters by camera, lens,
+          date taken, exposure and text. Recent photos and folders, and full control to forget
+          them.</p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-15">
+      <description>
+        <p>First release: preview and grouped EXIF metadata for JPEG, PNG, TIFF, WebP, HEIF and
+          camera RAW files, folders and slideshows, and a switchable ExifTool engine.</p>
+      </description>
+    </release>
+  </releases>
 </component>
