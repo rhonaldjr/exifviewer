@@ -48,6 +48,14 @@
     <binary>snapinfo</binary>
   </provides>
   <releases>
+    <release version="0.5.0" date="2026-12-15">
+      <description>
+        <p>Copy all of a photo's metadata to the clipboard as text or JSON (Ctrl+Shift+C, the
+          Metadata menu, the panel's Copy button or the filmstrip's right-click menu), or a
+          single tag from its right-click menu. Paths in your home folder are shown as ~, and
+          photos opened from a terminal are remembered correctly. New screenshots.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-15">
       <description>
         <p>SnapInfo prepares the next photos in the background, so stepping through a shoot
