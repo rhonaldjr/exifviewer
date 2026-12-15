@@ -20,7 +20,7 @@ use egui::{
     Align, Align2, Color32, Context, FontId, Id, Key, KeyboardShortcut, Modifiers, RichText, Sense,
     TextureHandle, TextureOptions, Ui, Vec2,
 };
-use loader::{Event, Loader, PhotoId, PreviewResult, SUPPORTED_EXTENSIONS};
+use loader::{Event, Loader, Need, PhotoId, PreviewResult, SUPPORTED_EXTENSIONS};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -100,6 +100,13 @@ const TABS: &[Tab] = &[
     Tab::Group(Group::Other),
     Tab::All,
 ];
+
+/// Previews prepared ahead of the current photo, in the viewing direction.
+/// With previews up to 2560 px, the window of current + ahead + behind
+/// photos stays under about 200 MB of image memory.
+const PREPARE_AHEAD: usize = 5;
+/// Previews kept behind the current photo (the nearest is also loaded).
+const KEEP_BEHIND: usize = 2;
 
 /// Preferences remembered between sessions.
 #[derive(Serialize, Deserialize)]
@@ -262,6 +269,8 @@ pub struct SnapInfoApp {
     /// When the slideshow was last paused, for the brief "Paused" badge.
     paused_at: Option<Instant>,
     fade: Option<slideshow::Fade>,
+    /// Viewing direction (1 forward, -1 back): previews are prepared ahead.
+    direction: isize,
     /// System CJK font, loaded when such text first appears.
     cjk: fonts::CjkFont,
     dialog_open: bool,
@@ -327,6 +336,7 @@ impl SnapInfoApp {
             last_advance: Instant::now(),
             paused_at: None,
             fade: None,
+            direction: 1,
             cjk: fonts::CjkFont::new(cc.egui_ctx.clone()),
             dialog_open: false,
             modal: Modal::None,
@@ -651,7 +661,15 @@ impl SnapInfoApp {
 
     // -- navigation & previews ----------------------------------------------
 
+    /// Show photo `idx`; the viewing direction follows the jump.
     fn go_to(&mut self, idx: usize) {
+        if idx != self.current {
+            self.direction = if idx > self.current { 1 } else { -1 };
+        }
+        self.show(idx);
+    }
+
+    fn show(&mut self, idx: usize) {
         if self.photos.is_empty() {
             self.current = 0;
             return;
@@ -670,29 +688,36 @@ impl SnapInfoApp {
             return;
         }
         let idx = (self.current as isize + delta).rem_euclid(n as isize) as usize;
-        self.go_to(idx);
+        // Stepping past the end wraps around, but still goes forward.
+        self.direction = delta.signum();
+        self.show(idx);
     }
 
-    /// Keep previews for the current photo and its neighbours; free the rest.
+    /// Photos whose previews are kept, in the order they are wanted: the
+    /// current one, the next ones in the viewing direction (wrapping around
+    /// like the slideshow), then the ones just behind.
+    fn preview_window(&self) -> Vec<usize> {
+        preview_window(self.current, self.photos.len(), self.direction)
+    }
+
+    /// Load previews for the preview window, nearest first; free the rest.
     fn ensure_previews(&mut self) {
-        let keep = self.current.saturating_sub(2)..=self.current + 2;
+        let window = self.preview_window();
         for (i, p) in self.photos.iter_mut().enumerate() {
-            if !keep.contains(&i) && !matches!(p.preview, Slot::Empty) {
+            if !window.contains(&i) && !matches!(p.preview, Slot::Empty) {
                 p.preview = Slot::Empty;
             }
         }
-        let want = [
-            Some(self.current),
-            self.current.checked_add(1),
-            self.current.checked_sub(1),
-        ];
-        for (n, idx) in want.into_iter().flatten().enumerate() {
+        // The furthest one behind is only kept, not loaded.
+        let load = window.len().min(1 + PREPARE_AHEAD + KEEP_BEHIND - 1);
+        for (n, &idx) in window.iter().take(load).enumerate() {
             if let Some(p) = self.photos.get_mut(idx)
                 && matches!(p.preview, Slot::Empty)
                 && !matches!(p.stage, Stage::Failed(_) | Stage::Cancelled)
             {
                 p.preview = Slot::Loading;
-                self.loader.preview(p.id, p.path.clone(), n == 0);
+                let need = if n == 0 { Need::Now } else { Need::Soon };
+                self.loader.preview(p.id, p.path.clone(), need);
             }
         }
     }
@@ -955,7 +980,7 @@ impl SnapInfoApp {
                     let Some(idx) = self.photos.iter().position(|p| p.id == id) else {
                         continue;
                     };
-                    let wanted = idx + 2 >= self.current && idx <= self.current + 2;
+                    let wanted = self.preview_window().contains(&idx);
                     let p = &mut self.photos[idx];
                     if !wanted || !matches!(p.preview, Slot::Loading) {
                         continue;
@@ -2527,6 +2552,25 @@ fn when(then: i64, now: i64) -> String {
     }
 }
 
+/// See [`SnapInfoApp::preview_window`]: photos `n`, current `current`.
+fn preview_window(current: usize, n: usize, direction: isize) -> Vec<usize> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let at = |offset: isize| (current as isize + offset).rem_euclid(n as isize) as usize;
+    let dir = if direction < 0 { -1 } else { 1 };
+    let mut out = vec![current.min(n - 1)];
+    let offsets = (1..=PREPARE_AHEAD as isize)
+        .map(|k| k * dir)
+        .chain((1..=KEEP_BEHIND as isize).map(|k| -k * dir));
+    for i in offsets.map(at) {
+        if !out.contains(&i) {
+            out.push(i);
+        }
+    }
+    out
+}
+
 fn centered(ui: &mut Ui, rect: egui::Rect, add: impl FnOnce(&mut Ui)) {
     centered_lifted(ui, rect, 90.0, add);
 }
@@ -2712,6 +2756,18 @@ mod tests {
             Some("1/160 s  ·  f/8.0  ·  ISO 100")
         );
         assert_eq!(camera_line(&md(&[])), None);
+    }
+
+    #[test]
+    fn previews_are_prepared_ahead_in_viewing_direction() {
+        assert_eq!(preview_window(3, 20, 1), [3, 4, 5, 6, 7, 8, 2, 1]);
+        assert_eq!(preview_window(3, 20, -1), [3, 2, 1, 0, 19, 18, 4, 5]);
+        // The last photo prepares the first ones (the slideshow wraps).
+        assert_eq!(preview_window(9, 10, 1), [9, 0, 1, 2, 3, 4, 8, 7]);
+        // Small sets: each photo once.
+        assert_eq!(preview_window(0, 3, 1), [0, 1, 2]);
+        assert_eq!(preview_window(0, 1, 1), [0]);
+        assert!(preview_window(0, 0, 1).is_empty());
     }
 
     #[test]

@@ -127,6 +127,18 @@ struct Job {
     generation: u64,
     /// For the photo on screen: its large reads go first on hard drives.
     urgent: bool,
+    /// A preview prepared ahead: queued after urgent work, before the rest.
+    soon: bool,
+}
+
+/// How soon a preview is needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// The photo on screen: ahead of everything.
+    Now,
+    /// Prepared ahead (the next photos): after `Now`, before other work
+    /// such as reading the metadata of the rest of a large folder.
+    Soon,
 }
 
 struct Shared {
@@ -204,20 +216,34 @@ impl Loader {
             },
             generation: self.generation(),
             urgent: false,
+            soon: false,
         };
         self.push(job, current);
     }
 
-    /// Queue a full-size preview; `urgent` puts it ahead of everything else.
-    pub fn preview(&self, id: PhotoId, path: PathBuf, urgent: bool) {
+    /// Queue a full-size preview.
+    pub fn preview(&self, id: PhotoId, path: PathBuf, need: Need) {
         let job = Job {
             id,
             path,
             kind: JobKind::Preview,
             generation: self.generation(),
             urgent: false,
+            soon: false,
         };
-        self.push(job, urgent);
+        match need {
+            Need::Now => self.push(job, true),
+            Need::Soon => {
+                let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                // In the order asked, after urgent and earlier "soon" jobs.
+                let at = q
+                    .iter()
+                    .position(|j| !j.urgent && !j.soon)
+                    .unwrap_or(q.len());
+                q.insert(at, Job { soon: true, ..job });
+                self.shared.ready.notify_one();
+            }
+        }
     }
 
     /// Drop all queued work and make running jobs stop at the next checkpoint.
