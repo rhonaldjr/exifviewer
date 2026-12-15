@@ -94,8 +94,8 @@ pub enum Event {
     Picked(Vec<PathBuf>),
     /// A message for the status bar.
     Status(String),
-    /// A problem worth a warning in the status bar.
-    Warning(String),
+    /// News from the photo library thread.
+    Library(library::Reply),
     /// ExifTool download progress (bytes, total if known).
     DownloadProgress(u64, Option<u64>),
     /// ExifTool download finished: engine name, or an error message.

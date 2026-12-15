@@ -103,6 +103,8 @@ snapinfo --backend exiftool x.ARW  # use ExifTool for full maker notes
 snapinfo --install-exiftool      # download ExifTool (SHA-256 verified) for your user
 ```
 
+SnapInfo remembers what you open. Reopen it from **File ▸ Open Recent** or the start screen. Right-click a recent item, or a photo in the filmstrip, to remove it from the library. **File ▸ Clear History & Library…** lets you choose what to forget: the recent list, the library, cached thumbnails or settings. Your photo files are never changed.
+
 Opening a folder shows the photos it contains. Tick **Include subfolders** in the toolbar to scan subfolders too (hidden folders are skipped, and links to other folders are not followed). Files SnapInfo can't read are listed in the status bar; the rest still open.
 
 | Shortcut | Action |
@@ -132,7 +134,7 @@ Photos can come from anywhere, so SnapInfo treats every file as untrusted input:
 - ExifTool is started without a shell, with its config file disabled and a cleared environment, behind a timeout and an output size limit. Only absolute `PATH` entries are searched.
 - Dependencies are audited in CI with `cargo-deny`.
 
-**Privacy.** To build your photo library, SnapInfo remembers the photos and folders you open, with their camera, lens, date and exposure, in `~/.local/share/snapinfo/library.db`, with small thumbnails in `~/.cache/snapinfo/thumbs` (limited to 500 MB). Both stay on your computer and are readable only by you. Turn recording off with **File ▸ Remember Opened Photos**.
+**Privacy.** To build your photo library, SnapInfo remembers the photos and folders you open, with their camera, lens, date and exposure, in `~/.local/share/snapinfo/library.db`, with small thumbnails in `~/.cache/snapinfo/thumbs` (limited to 500 MB). Both stay on your computer and are readable only by you. Turn recording off with **File ▸ Remember Opened Photos**, and erase what was stored with **File ▸ Clear History & Library…**.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 

@@ -7,7 +7,7 @@ mod loader;
 
 use eframe::egui;
 
-use crate::library;
+use crate::library::{self, Op, RecentItem, RecentKind, thumbs::ThumbCache};
 use crate::limits::{display_path, sanitize};
 use crate::metadata::{self, Backend, Entry, Group, Metadata, exiftool};
 use crate::preview::Origin;
@@ -18,6 +18,7 @@ use egui::{
 use loader::{Event, Loader, PhotoId, PreviewResult, SUPPORTED_EXTENSIONS};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -200,6 +201,20 @@ enum Modal {
     Help,
     About,
     ExifToolSetup,
+    ClearHistory,
+}
+
+/// Choices in the "Clear History & Library" dialog.
+#[derive(Default)]
+struct ClearDialog {
+    recent: bool,
+    library: bool,
+    thumbnails: bool,
+    settings: bool,
+    /// Library counts and thumbnail usage (files, bytes), once known.
+    stats: Option<(library::Stats, u64, u64)>,
+    /// Give Cancel the keyboard focus when the dialog opens.
+    focus_cancel: bool,
 }
 
 /// State of the ExifTool setup dialog.
@@ -235,6 +250,11 @@ pub struct SnapInfoApp {
     /// Background writer for the photo library; `None` when the user turned
     /// "Remember opened photos" off.
     library: Option<library::Writer>,
+    /// On-disk thumbnail cache (also used while recording is off, to clear it).
+    thumbs: Option<Arc<ThumbCache>>,
+    recent_folders: Vec<RecentItem>,
+    recent_photos: Vec<RecentItem>,
+    clear_dialog: ClearDialog,
     /// Sends events to ourselves from background threads.
     events_tx: Sender<Event>,
     /// Debug aid: `SNAPINFO_SCREENSHOT=/path.png` saves a screenshot once
@@ -287,12 +307,17 @@ impl SnapInfoApp {
             engine_name: String::new(),
             scroll_filmstrip: false,
             library: None,
+            thumbs: None,
+            recent_folders: Vec::new(),
+            recent_photos: Vec::new(),
+            clear_dialog: ClearDialog::default(),
             events_tx,
             screenshot: std::env::var_os("SNAPINFO_SCREENSHOT")
                 .map(|p| (PathBuf::from(p), Instant::now(), false)),
         };
         app.engine_name = app.settings.backend.engine_name();
-        app.set_remember(app.settings.remember_photos, &cc.egui_ctx);
+        app.start_library(&cc.egui_ctx);
+        app.set_remember(app.settings.remember_photos);
         if offer_setup {
             app.modal = Modal::ExifToolSetup;
         }
@@ -328,44 +353,130 @@ impl SnapInfoApp {
             self.loader.scan(dirs, self.settings.include_subfolders);
         }
         if !files.is_empty() {
-            if let Some(lib) = &self.library {
-                for f in &files {
-                    lib.send(library::Op::Recent {
-                        path: f.clone(),
-                        kind: library::RecentKind::Photo,
-                    });
-                }
+            // Only real files go into the recent list.
+            for f in files.iter().filter(|f| f.is_file()) {
+                self.record(Op::Recent {
+                    path: f.clone(),
+                    kind: RecentKind::Photo,
+                });
             }
             self.add_photos(files);
         }
     }
 
-    /// Turn recording into the photo library on or off.
-    fn set_remember(&mut self, on: bool, ctx: &egui::Context) {
-        self.settings.remember_photos = on;
-        if !on {
-            // Dropping the writer finishes pending writes first.
-            self.library = None;
-            self.loader.set_thumb_cache(None);
-        } else if self.library.is_none() {
-            if let Some(cache) = library::thumbs::ThumbCache::open_default() {
-                let cache = std::sync::Arc::new(cache);
-                self.loader.set_thumb_cache(Some(cache.clone()));
-                // Keep the cache within its size limit, off the UI thread.
-                std::thread::spawn(move || {
-                    let r = cache.trim(library::thumbs::DEFAULT_MAX_BYTES);
-                    if r.files > 0 {
-                        log::info!("thumbnail cache: trimmed {} files", r.files);
-                    }
-                });
-            }
-            let tx = self.events_tx.clone();
-            let ctx = ctx.clone();
-            self.library = Some(library::Writer::open_default(move |msg| {
-                let _ = tx.send(Event::Warning(msg));
-                ctx.request_repaint();
-            }));
+    // -- library ------------------------------------------------------------
+
+    /// Start the library thread and the thumbnail cache. Both run even when
+    /// recording is off, so stored history can still be shown and cleared.
+    fn start_library(&mut self, ctx: &egui::Context) {
+        self.thumbs = ThumbCache::open_default().map(Arc::new);
+        if let Some(cache) = self.thumbs.clone() {
+            // Keep the cache within its size limit, off the UI thread.
+            std::thread::spawn(move || {
+                let r = cache.trim(library::thumbs::DEFAULT_MAX_BYTES);
+                if r.files > 0 {
+                    log::info!("thumbnail cache: trimmed {} files", r.files);
+                }
+            });
         }
+        let tx = self.events_tx.clone();
+        let ctx = ctx.clone();
+        self.library = Some(library::Writer::open_default(
+            self.thumbs.clone(),
+            move |reply| {
+                let _ = tx.send(Event::Library(reply));
+                ctx.request_repaint();
+            },
+        ));
+    }
+
+    /// Turn recording into the photo library on or off.
+    fn set_remember(&mut self, on: bool) {
+        self.settings.remember_photos = on;
+        self.loader
+            .set_thumb_cache(if on { self.thumbs.clone() } else { None });
+    }
+
+    /// Send a recording write, unless the user turned recording off.
+    fn record(&self, op: Op) {
+        if self.settings.remember_photos {
+            self.library_cmd(op);
+        }
+    }
+
+    /// Send a command (remove, clear, query) to the library thread.
+    fn library_cmd(&self, op: Op) {
+        if let Some(lib) = &self.library {
+            lib.send(op);
+        }
+    }
+
+    /// Open an item from the recent list, explaining if it has gone.
+    fn open_recent(&mut self, item: &RecentItem) {
+        if item.path.exists() {
+            self.open_paths(vec![item.path.clone()]);
+        } else {
+            self.warn(format!(
+                "{} no longer exists. It may have been moved, renamed or deleted. \
+                 Right-click it on the start screen to remove it from the list.",
+                display_path(&item.path)
+            ));
+        }
+    }
+
+    fn handle_library_reply(&mut self, reply: library::Reply) {
+        match reply {
+            library::Reply::Recent { folders, photos } => {
+                self.recent_folders = folders;
+                self.recent_photos = photos;
+            }
+            library::Reply::Stats {
+                stats,
+                thumb_files,
+                thumb_bytes,
+            } => self.clear_dialog.stats = Some((stats, thumb_files, thumb_bytes)),
+            library::Reply::Done(msg) => self.info(msg),
+            library::Reply::Problem(msg) => self.warn(msg),
+        }
+    }
+
+    /// Remove photos from the library (never from disk).
+    fn remove_from_library(&mut self, paths: Vec<PathBuf>) {
+        self.library_cmd(Op::RemovePhotos(paths));
+    }
+
+    fn open_clear_dialog(&mut self) {
+        self.clear_dialog = ClearDialog {
+            recent: true,
+            focus_cancel: true,
+            ..Default::default()
+        };
+        self.library_cmd(Op::Stats);
+        self.modal = Modal::ClearHistory;
+    }
+
+    fn apply_clear(&mut self, ctx: &egui::Context) {
+        let d = &self.clear_dialog;
+        let what = library::Clear {
+            recent: d.recent,
+            library: d.library,
+            thumbnails: d.thumbnails,
+        };
+        let reset = d.settings;
+        if what != library::Clear::default() {
+            self.library_cmd(Op::Clear(what));
+        }
+        if reset {
+            self.settings = Settings::default();
+            self.engine_name = self.settings.backend.engine_name();
+            self.set_remember(self.settings.remember_photos);
+            // Panel sizes and other remembered layout.
+            ctx.memory_mut(|m| *m = Default::default());
+            if what == library::Clear::default() {
+                self.info("Settings were reset to their defaults.");
+            }
+        }
+        self.modal = Modal::None;
     }
 
     fn add_photos(&mut self, files: Vec<PathBuf>) {
@@ -529,15 +640,23 @@ impl SnapInfoApp {
     }
 
     fn close_current(&mut self) {
-        if self.photos.is_empty() {
+        self.close_at(self.current);
+    }
+
+    /// Close one photo of the set (it stays in the library).
+    fn close_at(&mut self, idx: usize) {
+        if idx >= self.photos.len() {
             return;
         }
-        self.photos.remove(self.current);
+        self.photos.remove(idx);
         if self.photos.is_empty() {
             self.clear_all();
-        } else {
-            self.go_to(self.current.min(self.photos.len() - 1));
+            return;
         }
+        if idx < self.current {
+            self.current -= 1;
+        }
+        self.go_to(self.current.min(self.photos.len() - 1));
     }
 
     fn clear_all(&mut self) {
@@ -641,7 +760,7 @@ impl SnapInfoApp {
                     }
                 }
                 Event::Status(msg) => self.info(msg),
-                Event::Warning(msg) => self.warn(msg),
+                Event::Library(reply) => self.handle_library_reply(reply),
                 Event::DownloadProgress(done, total) => {
                     if matches!(self.setup, Setup::Downloading { .. }) {
                         self.setup = Setup::Downloading { done, total };
@@ -707,9 +826,9 @@ impl SnapInfoApp {
                     }
                     // Folders that could not be read are not remembered.
                     let readable = res.errors.is_empty() || !res.files.is_empty();
-                    if let (Some(lib), true) = (&self.library, readable) {
+                    if readable {
                         for dir in &res.dirs {
-                            lib.send(library::Op::Folder {
+                            self.record(Op::Folder {
                                 path: dir.clone(),
                                 recursive: res.recursive,
                             });
@@ -738,10 +857,8 @@ impl SnapInfoApp {
                     metadata,
                     thumb,
                 } => {
-                    if let (Some(lib), Some(p)) =
-                        (&self.library, self.photos.iter().find(|p| p.id == id))
-                    {
-                        lib.send(library::Op::Index {
+                    if let Some(p) = self.photos.iter().find(|p| p.id == id) {
+                        self.record(Op::Index {
                             path: p.path.clone(),
                             metadata: metadata.clone(),
                         });
@@ -996,6 +1113,7 @@ impl SnapInfoApp {
                     &mut self.settings.include_subfolders,
                     "Include Subfolders When Opening Folders",
                 );
+                ui.menu_button("Open Recent", |ui| self.recent_menu(ui));
                 ui.separator();
                 let has = !self.photos.is_empty();
                 if ui
@@ -1024,6 +1142,9 @@ impl SnapInfoApp {
                     self.clear_all();
                 }
                 ui.separator();
+                if ui.button("Clear History & Library…").clicked() {
+                    self.open_clear_dialog();
+                }
                 let mut remember = self.settings.remember_photos;
                 if ui
                     .checkbox(&mut remember, "Remember Opened Photos")
@@ -1035,8 +1156,7 @@ impl SnapInfoApp {
                     )
                     .changed()
                 {
-                    let ctx = ui.ctx().clone();
-                    self.set_remember(remember, &ctx);
+                    self.set_remember(remember);
                     self.info(if remember {
                         "Opened photos will be remembered."
                     } else {
@@ -1293,6 +1413,8 @@ impl SnapInfoApp {
 
     fn filmstrip(&mut self, ui: &mut Ui) {
         let mut clicked = None;
+        let mut close = None;
+        let mut forget = None;
         let thumb = Vec2::new(96.0, 72.0);
         let scroll = std::mem::take(&mut self.scroll_filmstrip);
         egui::ScrollArea::horizontal()
@@ -1368,6 +1490,21 @@ impl SnapInfoApp {
                         if resp.clicked() {
                             clicked = Some(i);
                         }
+                        resp.context_menu(|ui| {
+                            if ui.button("Close Photo").clicked() {
+                                close = Some(i);
+                            }
+                            if ui
+                                .button("Remove from Library")
+                                .on_hover_text(
+                                    "SnapInfo forgets this photo. It stays open now, \
+                                     and the file on disk is not changed.",
+                                )
+                                .clicked()
+                            {
+                                forget = Some(p.path.clone());
+                            }
+                        });
                         if selected && scroll {
                             resp.scroll_to_me(Some(Align::Center));
                         }
@@ -1376,6 +1513,12 @@ impl SnapInfoApp {
             });
         if let Some(i) = clicked {
             self.go_to(i);
+        }
+        if let Some(i) = close {
+            self.close_at(i);
+        }
+        if let Some(path) = forget {
+            self.remove_from_library(vec![path]);
         }
     }
 
@@ -1520,7 +1663,23 @@ impl SnapInfoApp {
         }
         let mut open = false;
         let mut folder = false;
-        centered(ui, rect, |ui| {
+        let mut open_item = None;
+        let mut remove_item = None;
+        // Newest first, folders and photos together.
+        let mut recent: Vec<&RecentItem> = self
+            .recent_folders
+            .iter()
+            .chain(&self.recent_photos)
+            .collect();
+        recent.sort_by_key(|r| std::cmp::Reverse(r.opened));
+        recent.truncate(8);
+        let lift = 90.0
+            + if recent.is_empty() {
+                0.0
+            } else {
+                30.0 + 11.0 * recent.len() as f32
+            };
+        centered_lifted(ui, rect, lift, |ui| {
             ui.label(RichText::new("SnapInfo").size(34.0).strong());
             ui.label("See the preview and EXIF details of your photos.");
             ui.add_space(16.0);
@@ -1546,7 +1705,46 @@ impl SnapInfoApp {
             ui.weak("…or drag photos or folders into this window.");
             ui.add_space(18.0);
             ui.weak("JPEG · PNG · TIFF · WebP · HEIF · RAW (CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2, PEF…)");
+            if !recent.is_empty() {
+                ui.add_space(22.0);
+                ui.label(RichText::new("Recent").strong());
+                ui.add_space(2.0);
+                for item in &recent {
+                    let resp = recent_button(ui, item, true);
+                    if resp.clicked() {
+                        open_item = Some((*item).clone());
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("Open").clicked() {
+                            open_item = Some((*item).clone());
+                        }
+                        let (label, tip) = match item.kind {
+                            RecentKind::Folder => (
+                                "Remove Folder from Library",
+                                "SnapInfo forgets this folder and its photos. Nothing on disk changes.",
+                            ),
+                            RecentKind::Photo => (
+                                "Remove from Library",
+                                "SnapInfo forgets this photo. The file on disk is not changed.",
+                            ),
+                        };
+                        if ui.button(label).on_hover_text(tip).clicked() {
+                            remove_item = Some((*item).clone());
+                        }
+                    });
+                }
+                ui.weak("Right-click an item to remove it.");
+            }
         });
+        if let Some(item) = open_item {
+            self.open_recent(&item);
+        }
+        if let Some(item) = remove_item {
+            match item.kind {
+                RecentKind::Folder => self.library_cmd(Op::RemoveFolder(item.path)),
+                RecentKind::Photo => self.remove_from_library(vec![item.path]),
+            }
+        }
         if open {
             self.open_dialog(false);
         }
@@ -1814,7 +2012,7 @@ impl SnapInfoApp {
     fn modals(&mut self, ctx: &Context) {
         let mut close = false;
         match self.modal {
-            Modal::None | Modal::ExifToolSetup => {}
+            Modal::None | Modal::ExifToolSetup | Modal::ClearHistory => {}
             Modal::Help => {
                 let r = egui::Modal::new(Id::unique("help")).show(ctx, |ui| {
                     ui.heading("Keyboard shortcuts");
@@ -1872,9 +2070,124 @@ impl SnapInfoApp {
         if matches!(self.modal, Modal::ExifToolSetup) {
             close |= self.setup_modal(ctx);
         }
+        if matches!(self.modal, Modal::ClearHistory) {
+            close |= self.clear_modal(ctx);
+        }
         if close {
             self.modal = Modal::None;
         }
+    }
+
+    /// Items of File ▸ Open Recent.
+    fn recent_menu(&mut self, ui: &mut Ui) {
+        ui.set_min_width(260.0);
+        if self.recent_folders.is_empty() && self.recent_photos.is_empty() {
+            ui.weak(if self.settings.remember_photos {
+                "Nothing opened yet"
+            } else {
+                "Recording is off (File ▸ Remember Opened Photos)"
+            });
+            return;
+        }
+        let mut open = None;
+        for (title, items) in [
+            ("Folders", &self.recent_folders),
+            ("Photos", &self.recent_photos),
+        ] {
+            if items.is_empty() {
+                continue;
+            }
+            ui.weak(title);
+            for item in items {
+                if recent_button(ui, item, false).clicked() {
+                    open = Some(item.clone());
+                }
+            }
+            ui.separator();
+        }
+        if ui.button("Clear Recent List").clicked() {
+            self.library_cmd(Op::Clear(library::Clear {
+                recent: true,
+                ..Default::default()
+            }));
+        }
+        if let Some(item) = open {
+            self.open_recent(&item);
+        }
+    }
+
+    /// "Clear History & Library" dialog. Returns true to close it.
+    fn clear_modal(&mut self, ctx: &Context) -> bool {
+        let mut close = false;
+        let mut apply = false;
+        let d = &mut self.clear_dialog;
+        let r = egui::Modal::new(Id::unique("clear-history")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading("Clear History & Library");
+            ui.label("Choose what SnapInfo should forget. Your photo files are never changed or deleted.");
+            ui.add_space(8.0);
+            let stats = d.stats;
+            let count = |f: &dyn Fn(&(library::Stats, u64, u64)) -> String| {
+                stats.as_ref().map_or_else(|| "Counting…".to_owned(), f)
+            };
+            let option = |ui: &mut Ui, on: &mut bool, title: &str, detail: String| {
+                ui.checkbox(on, RichText::new(title).strong());
+                ui.indent(title, |ui| ui.weak(detail));
+                ui.add_space(4.0);
+            };
+            option(
+                ui,
+                &mut d.recent,
+                "Recent list",
+                count(&|(s, _, _)| format!("{} opened recently", count_of(s.recent, "item"))),
+            );
+            option(
+                ui,
+                &mut d.library,
+                "Photo library",
+                count(&|(s, _, _)| {
+                    format!(
+                        "{} from {}, with their camera, lens, date and exposure details",
+                        count_of(s.photos, "photo"),
+                        count_of(s.folders, "folder")
+                    )
+                }),
+            );
+            option(
+                ui,
+                &mut d.thumbnails,
+                "Cached thumbnails",
+                count(&|(_, files, bytes)| {
+                    format!("{} using {}", count_of(*files, "thumbnail"), short_size(*bytes))
+                }),
+            );
+            option(
+                ui,
+                &mut d.settings,
+                "Settings",
+                "Engine, layout, slideshow and other preferences return to their defaults".into(),
+            );
+            ui.add_space(4.0);
+            let any = d.recent || d.library || d.thumbnails || d.settings;
+            ui.label(RichText::new("This can't be undone.").color(ui.visuals().warn_fg_color));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel");
+                if std::mem::take(&mut d.focus_cancel) {
+                    cancel.request_focus();
+                }
+                close = cancel.clicked();
+                apply = ui
+                    .add_enabled(any, egui::Button::new("Clear Selected"))
+                    .on_disabled_hover_text("Tick at least one item to clear")
+                    .clicked();
+            });
+        });
+        if apply {
+            self.apply_clear(ctx);
+            return true;
+        }
+        close || r.should_close()
     }
 
     /// Dialog offering to download ExifTool. Returns true to close it.
@@ -1989,12 +2302,76 @@ impl SnapInfoApp {
 // ---------------------------------------------------------------------------
 // Helpers
 
+/// A recent-list entry: icon and name, dimmed with "(missing)" when gone;
+/// the tooltip shows the full path and when it was opened.
+fn recent_button(ui: &mut Ui, item: &RecentItem, flat: bool) -> egui::Response {
+    let icon = match item.kind {
+        RecentKind::Folder => "🗁",
+        RecentKind::Photo => "🖼",
+    };
+    let name = item.path.file_name().map_or_else(
+        || display_path(&item.path),
+        |n| sanitize(&n.to_string_lossy()).into_owned(),
+    );
+    let mut text = RichText::new(if item.exists {
+        format!("{icon} {name}")
+    } else {
+        format!("{icon} {name} (missing)")
+    });
+    if !item.exists {
+        text = text.weak();
+    }
+    let hover = format!(
+        "{}\nOpened {}{}",
+        display_path(&item.path),
+        when(item.opened, library::now()),
+        if item.exists {
+            ""
+        } else {
+            "\nNot found: it may have been moved, renamed or deleted."
+        }
+    );
+    ui.add(egui::Button::new(text).frame(!flat))
+        .on_hover_text(hover)
+}
+
+/// "just now", "5 minutes ago", "yesterday", "3 days ago" or "on 2024-03-01".
+fn when(then: i64, now: i64) -> String {
+    let secs = (now - then).max(0);
+    let plural = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => plural(secs / 60, "minute"),
+        3600..86_400 => plural(secs / 3600, "hour"),
+        86_400..172_800 => "yesterday".into(),
+        172_800..604_800 => plural(secs / 86_400, "day"),
+        _ => {
+            // Civil date from days since 1970-01-01 (UTC).
+            let z = then.div_euclid(86_400) + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = yoe + era * 400 + i64::from(m <= 2);
+            format!("on {y:04}-{m:02}-{d:02}")
+        }
+    }
+}
+
 fn centered(ui: &mut Ui, rect: egui::Rect, add: impl FnOnce(&mut Ui)) {
+    centered_lifted(ui, rect, 90.0, add);
+}
+
+/// Like [`centered`], for content about `2 * lift` pixels tall.
+fn centered_lifted(ui: &mut Ui, rect: egui::Rect, lift: f32, add: impl FnOnce(&mut Ui)) {
     let width = rect.width().min(460.0);
     let inner = egui::Rect::from_center_size(rect.center(), Vec2::new(width, rect.height()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
         ui.with_layout(egui::Layout::top_down(Align::Center), |ui| {
-            ui.add_space((rect.height() / 2.0 - 90.0).max(0.0));
+            ui.add_space((rect.height() / 2.0 - lift).max(8.0));
             add(ui);
         });
     });
@@ -2007,6 +2384,19 @@ fn fit(size: Vec2, bounds: Vec2) -> Vec2 {
     }
     let s = (bounds.x / size.x).min(bounds.y / size.y);
     size * s
+}
+
+/// "1 photo", "9 photos", "1,240 photos".
+fn count_of(n: u64, noun: &str) -> String {
+    let digits = n.to_string();
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    format!("{grouped} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 fn short_size(bytes: u64) -> String {
@@ -2105,6 +2495,26 @@ mod tests {
                 .collect(),
             warnings: vec![],
         }
+    }
+
+    #[test]
+    fn counts_read_naturally() {
+        assert_eq!(count_of(1, "folder"), "1 folder");
+        assert_eq!(count_of(0, "photo"), "0 photos");
+        assert_eq!(count_of(1240, "photo"), "1,240 photos");
+        assert_eq!(count_of(1_000_000, "item"), "1,000,000 items");
+    }
+
+    #[test]
+    fn relative_times() {
+        let now = 1_800_000_000;
+        assert_eq!(when(now - 5, now), "just now");
+        assert_eq!(when(now - 60, now), "1 minute ago");
+        assert_eq!(when(now - 7200, now), "2 hours ago");
+        assert_eq!(when(now - 90_000, now), "yesterday");
+        assert_eq!(when(now - 3 * 86_400, now), "3 days ago");
+        assert_eq!(when(1_709_251_200, now), "on 2024-03-01");
+        assert_eq!(when(now + 50, now), "just now");
     }
 
     #[test]

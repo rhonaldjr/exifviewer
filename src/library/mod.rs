@@ -9,18 +9,21 @@
 
 mod record;
 pub mod thumbs;
+mod writer;
 
 pub use record::{PhotoRecord, file_stamp};
+pub use writer::{Clear, Op, Reply, Writer};
 
-use crate::metadata::Metadata;
 use crate::paths;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Current schema version, stored in `PRAGMA user_version`.
 const SCHEMA_VERSION: i32 = 1;
+
+/// Recent entries kept per kind.
+pub const MAX_RECENT: usize = 50;
 
 /// Most tags stored per photo for text search.
 pub const MAX_TAGS_PER_PHOTO: usize = 400;
@@ -87,6 +90,28 @@ impl RecentKind {
     }
 }
 
+/// A photo version: path, size and mtime (identifies its thumbnail).
+pub type Stamp = (PathBuf, u64, i64);
+
+/// An entry of the recent list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentItem {
+    pub path: PathBuf,
+    pub kind: RecentKind,
+    /// Seconds since the Unix epoch.
+    pub opened: i64,
+    /// Whether the file or folder still exists.
+    pub exists: bool,
+}
+
+/// How much the library holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub photos: u64,
+    pub folders: u64,
+    pub recent: u64,
+}
+
 pub struct Library {
     conn: Connection,
 }
@@ -98,8 +123,18 @@ pub struct Opened {
     pub notice: Option<String>,
 }
 
+impl Opened {
+    #[cfg(test)]
+    fn plain(library: Library) -> Opened {
+        Opened {
+            library,
+            notice: None,
+        }
+    }
+}
+
 /// Seconds since the Unix epoch.
-fn now() -> i64 {
+pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -231,13 +266,128 @@ impl Library {
         tx.commit()
     }
 
+    /// The most recently opened items of one kind, newest first.
+    pub fn recent(&self, kind: RecentKind, limit: usize) -> rusqlite::Result<Vec<RecentItem>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT path, opened FROM recent WHERE kind = ?1 ORDER BY opened DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![kind.as_str(), limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.map(|r| {
+            r.map(|(path, opened)| {
+                let path = PathBuf::from(path);
+                RecentItem {
+                    exists: path.exists(),
+                    path,
+                    kind,
+                    opened,
+                }
+            })
+        })
+        .collect()
+    }
+
+    /// Counts shown in the "Clear History & Library" dialog.
+    pub fn stats(&self) -> rusqlite::Result<Stats> {
+        let count = |sql: &str| {
+            self.conn
+                .query_row(sql, [], |r| r.get::<_, i64>(0))
+                .map(|n| n as u64)
+        };
+        Ok(Stats {
+            photos: count("SELECT COUNT(*) FROM photos")?,
+            folders: count("SELECT COUNT(*) FROM folders")?,
+            recent: count("SELECT COUNT(*) FROM recent")?,
+        })
+    }
+
+    /// Remove photos from the library (never from disk). Returns the
+    /// (path, size, mtime) of each removed photo, to drop its thumbnail.
+    pub fn remove_photos(&mut self, paths: &[PathBuf]) -> rusqlite::Result<Vec<Stamp>> {
+        let tx = self.conn.transaction()?;
+        let mut removed = Vec::new();
+        for path in paths {
+            let Some(p) = path_str(path) else { continue };
+            let row: Option<(i64, i64)> = tx
+                .query_row(
+                    "DELETE FROM photos WHERE path = ?1 RETURNING size, mtime",
+                    [p],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            tx.execute("DELETE FROM recent WHERE path = ?1 AND kind = 'photo'", [p])?;
+            if let Some((size, mtime)) = row {
+                removed.push((path.clone(), size as u64, mtime));
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Remove a folder, its photos (including those in subfolders) and its
+    /// recent entry from the library.
+    pub fn remove_folder(&mut self, path: &Path) -> rusqlite::Result<Vec<Stamp>> {
+        let Some(p) = path_str(path) else {
+            return Ok(Vec::new());
+        };
+        let prefix = format!("{}/", p.trim_end_matches('/'));
+        let tx = self.conn.transaction()?;
+        let removed = {
+            let mut st = tx.prepare(
+                "DELETE FROM photos WHERE folder = ?1 OR substr(folder, 1, length(?2)) = ?2
+                 RETURNING path, size, mtime",
+            )?;
+            let rows = st.query_map(params![p, prefix], |r| {
+                Ok((
+                    PathBuf::from(r.get::<_, String>(0)?),
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for path in &removed {
+            if let Some(ps) = path_str(&path.0) {
+                tx.execute("DELETE FROM recent WHERE path = ?1", [ps])?;
+            }
+        }
+        tx.execute("DELETE FROM folders WHERE path = ?1", [p])?;
+        tx.execute(
+            "DELETE FROM recent WHERE path = ?1 AND kind = 'folder'",
+            [p],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Forget the recent list. Returns the number of entries removed.
+    pub fn clear_recent(&self) -> rusqlite::Result<u64> {
+        self.conn
+            .execute("DELETE FROM recent", [])
+            .map(|n| n as u64)
+    }
+
+    /// Forget every photo and folder. Returns (photos, folders) removed.
+    pub fn clear_library(&mut self) -> rusqlite::Result<(u64, u64)> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM tags", [])?;
+        let photos = tx.execute("DELETE FROM photos", [])? as u64;
+        let folders = tx.execute("DELETE FROM folders", [])? as u64;
+        tx.commit()?;
+        // Give the space back; the database is small, so this is quick.
+        let _ = self.conn.execute_batch("VACUUM");
+        Ok((photos, folders))
+    }
+
     /// Apply several writes in one transaction (much faster on disk).
-    fn apply_batch(&mut self, ops: &[Op]) -> rusqlite::Result<()> {
+    fn apply_batch(&mut self, ops: &[&Op]) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;
         for op in ops {
             match op {
                 #[cfg(test)]
                 Op::Photo(rec) => record_in(&tx, rec)?,
+                op if !op.is_write() => {}
                 Op::Index { path, metadata } => {
                     if let Some(rec) = PhotoRecord::from_metadata(path, metadata) {
                         record_in(&tx, &rec)?;
@@ -245,19 +395,20 @@ impl Library {
                 }
                 Op::Folder { path, recursive } => folder_in(&tx, path, *recursive)?,
                 Op::Recent { path, kind } => recent_in(&tx, path, *kind)?,
+                _ => {}
             }
         }
         tx.commit()
     }
 
-    #[allow(dead_code)] // used by the history and library views (#21, #22)
+    #[cfg(test)]
     pub fn photo_count(&self) -> rusqlite::Result<u64> {
         self.conn
             .query_row("SELECT COUNT(*) FROM photos", [], |r| r.get::<_, i64>(0))
             .map(|n| n as u64)
     }
 
-    #[allow(dead_code)] // used by the history and library views (#21, #22)
+    #[cfg(test)]
     pub fn folder_count(&self) -> rusqlite::Result<u64> {
         self.conn
             .query_row("SELECT COUNT(*) FROM folders", [], |r| r.get::<_, i64>(0))
@@ -290,6 +441,12 @@ fn recent_in(conn: &Connection, path: &Path, kind: RecentKind) -> rusqlite::Resu
         "INSERT INTO recent (path, kind, opened) VALUES (?1, ?2, ?3)
          ON CONFLICT(path, kind) DO UPDATE SET opened = excluded.opened",
         params![p, kind.as_str(), now()],
+    )?;
+    // Keep the list short: only the newest entries are ever shown.
+    conn.execute(
+        "DELETE FROM recent WHERE kind = ?1 AND path NOT IN
+            (SELECT path FROM recent WHERE kind = ?1 ORDER BY opened DESC LIMIT ?2)",
+        params![kind.as_str(), MAX_RECENT as i64],
     )?;
     Ok(())
 }
@@ -337,114 +494,6 @@ fn record_in(conn: &Connection, rec: &PhotoRecord) -> rusqlite::Result<()> {
         ins.execute(params![id, name, value])?;
     }
     Ok(())
-}
-
-/// A write for the background [`Writer`].
-pub enum Op {
-    /// Index a photo from metadata the viewer read; the file's size and
-    /// date are looked up on the writer thread.
-    Index {
-        path: PathBuf,
-        metadata: Box<Metadata>,
-    },
-    #[cfg(test)]
-    Photo(Box<PhotoRecord>),
-    Folder {
-        path: PathBuf,
-        recursive: bool,
-    },
-    Recent {
-        path: PathBuf,
-        kind: RecentKind,
-    },
-}
-
-/// Most writes applied in one transaction.
-const MAX_BATCH: usize = 256;
-
-/// Background thread that owns a library connection and applies writes in
-/// batches. Dropping the writer finishes pending writes, then stops.
-pub struct Writer {
-    tx: Option<Sender<Op>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Writer {
-    #[cfg(test)]
-    pub fn spawn(library: Library) -> Writer {
-        Self::spawn_with(move || Some(library))
-    }
-
-    /// Open the default library on the writer thread (its integrity check
-    /// can take a moment) and report problems through `notify`.
-    pub fn open_default(notify: impl FnOnce(String) + Send + 'static) -> Writer {
-        Self::spawn_with(move || {
-            let opened = Library::default_path()
-                .ok_or_else(|| "could not find your home folder".to_owned())
-                .and_then(|p| Library::open(&p));
-            match opened {
-                Ok(Opened { library, notice }) => {
-                    if let Some(n) = notice {
-                        notify(n);
-                    }
-                    Some(library)
-                }
-                Err(e) => {
-                    notify(format!(
-                        "The photo library is unavailable ({e}); opened photos won't be remembered."
-                    ));
-                    None
-                }
-            }
-        })
-    }
-
-    fn spawn_with(open: impl FnOnce() -> Option<Library> + Send + 'static) -> Writer {
-        let (tx, rx) = channel();
-        let thread = std::thread::Builder::new()
-            .name("snapinfo-library".into())
-            .spawn(move || {
-                if let Some(library) = open() {
-                    write_loop(library, &rx);
-                }
-            })
-            .ok();
-        Writer {
-            tx: thread.is_some().then_some(tx),
-            thread,
-        }
-    }
-
-    pub fn send(&self, op: Op) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(op);
-        }
-    }
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        self.tx = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-fn write_loop(mut library: Library, rx: &Receiver<Op>) {
-    while let Ok(first) = rx.recv() {
-        let mut ops = vec![first];
-        while ops.len() < MAX_BATCH {
-            match rx.try_recv() {
-                Ok(op) => ops.push(op),
-                Err(_) => break,
-            }
-        }
-        // A failing write must not take the app down; the library is a cache.
-        if let Err(e) = library.apply_batch(&ops) {
-            log::warn!("library: could not save {} change(s): {e}", ops.len());
-        }
-    }
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), String> {
@@ -569,6 +618,118 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM recent", [], |r| r.get(0))
             .unwrap();
         assert_eq!(recent, 2);
+    }
+
+    fn rec_at(path: &str) -> PhotoRecord {
+        let mut rec = sample_record(Path::new(path));
+        rec.path = PathBuf::from(path);
+        rec
+    }
+
+    #[test]
+    fn remove_folder_only_matches_whole_path_segments() {
+        let mut lib = Library::in_memory();
+        for p in [
+            "/photos/2024/a.jpg",
+            "/photos/2024/trip/b.jpg",
+            "/photos/2024-old/c.jpg",
+            "/photos/2024_%/d.jpg",
+        ] {
+            lib.record(&rec_at(p)).unwrap();
+        }
+        lib.add_folder(Path::new("/photos/2024"), true).unwrap();
+        lib.add_recent(Path::new("/photos/2024/trip/b.jpg"), RecentKind::Photo)
+            .unwrap();
+        let removed = lib.remove_folder(Path::new("/photos/2024")).unwrap();
+        let mut gone: Vec<_> = removed.iter().map(|r| r.0.display().to_string()).collect();
+        gone.sort();
+        assert_eq!(gone, ["/photos/2024/a.jpg", "/photos/2024/trip/b.jpg"]);
+        let st = lib.stats().unwrap();
+        assert_eq!((st.photos, st.folders, st.recent), (2, 0, 0));
+        let tags: i64 = lib
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM tags WHERE photo_id NOT IN (SELECT id FROM photos)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tags, 0, "tags of removed photos are deleted too");
+    }
+
+    #[test]
+    fn remove_photos_clear_and_recent() {
+        let mut lib = Library::in_memory();
+        lib.record(&rec_at("/p/a.jpg")).unwrap();
+        lib.record(&rec_at("/p/b.jpg")).unwrap();
+        lib.add_recent(Path::new("/p/a.jpg"), RecentKind::Photo)
+            .unwrap();
+        let removed = lib
+            .remove_photos(&[PathBuf::from("/p/a.jpg"), PathBuf::from("/p/none.jpg")])
+            .unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(lib.stats().unwrap().recent, 0);
+
+        for i in 0..(MAX_RECENT + 20) {
+            lib.add_recent(Path::new(&format!("/p/{i}.jpg")), RecentKind::Photo)
+                .unwrap();
+        }
+        assert_eq!(lib.stats().unwrap().recent as usize, MAX_RECENT);
+        let shown = lib.recent(RecentKind::Photo, 10).unwrap();
+        assert_eq!(shown.len(), 10);
+        assert!(shown.iter().all(|r| !r.exists));
+
+        assert_eq!(lib.clear_library().unwrap(), (1, 0));
+        assert_eq!(lib.clear_recent().unwrap() as usize, MAX_RECENT);
+        assert_eq!(lib.stats().unwrap(), Stats::default());
+    }
+
+    #[test]
+    fn writer_replies_in_order() {
+        use std::sync::mpsc::channel;
+        let (tx, rx) = channel();
+        let writer = Writer::spawn_replying(Library::in_memory(), None, move |r| {
+            let _ = tx.send(r);
+        });
+        writer.send(Op::Photo(Box::new(rec_at("/p/a.jpg"))));
+        writer.send(Op::Recent {
+            path: "/p/a.jpg".into(),
+            kind: RecentKind::Photo,
+        });
+        writer.send(Op::Stats);
+        writer.send(Op::RemovePhotos(vec!["/p/a.jpg".into()]));
+        writer.send(Op::Clear(Clear {
+            recent: true,
+            library: true,
+            thumbnails: false,
+        }));
+        drop(writer);
+        let replies: Vec<Reply> = rx.iter().collect();
+        // Initial recent list, then the stats taken after the writes.
+        assert!(matches!(replies[0], Reply::Recent { .. }));
+        let stats = replies.iter().find_map(|r| match r {
+            Reply::Stats { stats, .. } => Some(*stats),
+            _ => None,
+        });
+        assert_eq!(stats.map(|s| (s.photos, s.recent)), Some((1, 1)));
+        let done: Vec<&str> = replies
+            .iter()
+            .filter_map(|r| match r {
+                Reply::Done(m) => Some(m.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            done[0].starts_with("Removed 1 photo from the library"),
+            "{done:?}"
+        );
+        assert_eq!(done[1], "Cleared 0 photos and 0 folders, 0 recent items.");
+        match replies.last() {
+            Some(Reply::Recent { folders, photos }) => {
+                assert!(folders.is_empty() && photos.is_empty());
+            }
+            other => panic!("expected a final recent list, got {other:?}"),
+        }
     }
 
     #[test]
