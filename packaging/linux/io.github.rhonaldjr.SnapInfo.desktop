@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=SnapInfo
+GenericName=Photo Metadata Viewer
+Comment=Preview photos and view their EXIF camera, lens and exposure information
+Exec=snapinfo %F
+Icon=io.github.rhonaldjr.SnapInfo
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+Keywords=exif;metadata;photo;raw;camera;lens;exposure;slideshow;
+MimeType=image/jpeg;image/png;image/tiff;image/webp;image/gif;image/bmp;image/heif;image/heic;image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-nikon-nrw;image/x-sony-arw;image/x-sony-srf;image/x-sony-sr2;image/x-adobe-dng;image/x-fuji-raf;image/x-olympus-orf;image/x-panasonic-rw2;image/x-panasonic-raw;image/x-pentax-pef;image/x-samsung-srw;image/x-hasselblad-3fr;image/x-kodak-dcr;image/x-kodak-kdc;image/x-sigma-x3f;
+StartupWMClass=io.github.rhonaldjr.SnapInfo
+StartupNotify=true

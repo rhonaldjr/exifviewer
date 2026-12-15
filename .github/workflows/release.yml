@@ -1,0 +1,159 @@
+name: Release
+
+# Builds .deb, .rpm, AppImage and tar.gz for x86_64 and aarch64.
+# - Pull requests / manual runs: packages are uploaded as workflow artifacts.
+# - Pushing a tag `vX.Y.Z`, or creating/publishing a release in the GitHub UI:
+#   the packages and SHA256SUMS are attached to the GitHub Release (created
+#   if it does not exist yet).
+
+on:
+  push:
+    tags: ["v*"]
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/release.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A tag push and a UI-created release for the same tag run one after another.
+  group: release-${{ github.event.release.tag_name || github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 => glibc 2.35 baseline (Debian 12+, Ubuntu/Pop!_OS 22.04+, Fedora 36+)
+          - arch: amd64
+            uname: x86_64
+            runner: ubuntu-22.04
+          - arch: arm64
+            uname: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.release.tag_name || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.arch }}
+
+      - name: Version
+        id: v
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="snapinfo") | .version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: cargo test --locked --release
+
+      - name: Build
+        run: cargo build --locked --release
+
+      - name: Stage (binary + bundled ExifTool/Perl + desktop files)
+        run: packaging/stage.sh ${{ matrix.arch }} target/release/snapinfo "$PWD/dist/root"
+
+      - name: Install nfpm (pinned, checksum verified)
+        run: |
+          source packaging/versions.env
+          if [ "${{ matrix.arch }}" = amd64 ]; then a=x86_64; sha=$NFPM_SHA256_AMD64; else a=arm64; sha=$NFPM_SHA256_ARM64; fi
+          curl --proto '=https' -fsSL -o /tmp/nfpm.tgz \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_${a}.tar.gz"
+          echo "$sha  /tmp/nfpm.tgz" | sha256sum -c -
+          tar -xzf /tmp/nfpm.tgz -C /tmp nfpm
+
+      - name: Package .deb and .rpm
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p dist/out
+          cd dist/root
+          /tmp/nfpm package -f "$GITHUB_WORKSPACE/packaging/nfpm.yaml" -p deb -t "$GITHUB_WORKSPACE/dist/out/"
+          /tmp/nfpm package -f "$GITHUB_WORKSPACE/packaging/nfpm.yaml" -p rpm -t "$GITHUB_WORKSPACE/dist/out/"
+
+      - name: Package AppImage
+        run: |
+          packaging/appimage.sh ${{ matrix.arch }} dist/root \
+            "dist/out/SnapInfo-${{ steps.v.outputs.version }}-${{ matrix.uname }}.AppImage"
+
+      - name: Package tar.gz
+        run: |
+          name="snapinfo-${{ steps.v.outputs.version }}-linux-${{ matrix.uname }}"
+          tar -C dist/root --owner=0 --group=0 --transform "s,^\.,$name," -czf "dist/out/$name.tar.gz" .
+
+      - name: Smoke test packages
+        run: |
+          # The staged binary must find its bundled ExifTool and read a photo.
+          dist/root/usr/bin/snapinfo --version
+          dist/root/usr/bin/snapinfo --backend exiftool --print assets/snapinfo-256.png | grep -q "Engine: ExifTool"
+          dpkg-deb --info dist/out/*.deb >/dev/null
+          ls -la dist/out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snapinfo-${{ matrix.arch }}
+          path: dist/out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.release.tag_name || github.ref }}
+
+      - name: Check tag matches Cargo version
+        id: tag
+        run: |
+          tag="${{ github.event.release.tag_name || github.ref_name }}"
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "$tag" != "v$version" ]; then
+            echo "::error::Tag $tag does not match Cargo.toml version $version"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "SnapInfo $TAG" --generate-notes --verify-tag
+          fi
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber

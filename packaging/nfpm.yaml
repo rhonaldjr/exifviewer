@@ -1,0 +1,85 @@
+# nfpm config for .deb and .rpm (https://nfpm.goreleaser.com)
+# Expects env VERSION and ARCH (amd64|arm64); run from inside the staged tree
+# (packaging/stage.sh output) so the relative src paths resolve.
+name: snapinfo
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+section: graphics
+priority: optional
+maintainer: rhonaldjr <rhonaldjr@users.noreply.github.com>
+vendor: Akrogoniaios Technologies Corp.
+homepage: https://github.com/rhonaldjr/exifviewer
+license: MIT
+description: |
+  Simple, fast and secure photo metadata (EXIF) viewer.
+  Preview JPEG, PNG, TIFF, WebP, HEIF and camera RAW files and browse their
+  camera, lens, exposure, date and GPS metadata, grouped and searchable, with
+  a slideshow for whole folders. Includes ExifTool with its own Perl runtime
+  for manufacturer maker notes.
+
+contents:
+  - src: ./usr/bin/snapinfo
+    dst: /usr/bin/snapinfo
+    file_info: {mode: 0755}
+  - src: ./usr/lib/snapinfo
+    dst: /usr/lib/snapinfo
+    type: tree
+  - src: ./usr/share/applications/io.github.rhonaldjr.SnapInfo.desktop
+    dst: /usr/share/applications/io.github.rhonaldjr.SnapInfo.desktop
+  - src: ./usr/share/metainfo/io.github.rhonaldjr.SnapInfo.metainfo.xml
+    dst: /usr/share/metainfo/io.github.rhonaldjr.SnapInfo.metainfo.xml
+  - src: ./usr/share/icons/hicolor/scalable/apps/io.github.rhonaldjr.SnapInfo.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.github.rhonaldjr.SnapInfo.svg
+  - src: ./usr/share/icons/hicolor/16x16/apps/io.github.rhonaldjr.SnapInfo.png
+    dst: /usr/share/icons/hicolor/16x16/apps/io.github.rhonaldjr.SnapInfo.png
+  - src: ./usr/share/icons/hicolor/32x32/apps/io.github.rhonaldjr.SnapInfo.png
+    dst: /usr/share/icons/hicolor/32x32/apps/io.github.rhonaldjr.SnapInfo.png
+  - src: ./usr/share/icons/hicolor/48x48/apps/io.github.rhonaldjr.SnapInfo.png
+    dst: /usr/share/icons/hicolor/48x48/apps/io.github.rhonaldjr.SnapInfo.png
+  - src: ./usr/share/icons/hicolor/64x64/apps/io.github.rhonaldjr.SnapInfo.png
+    dst: /usr/share/icons/hicolor/64x64/apps/io.github.rhonaldjr.SnapInfo.png
+  - src: ./usr/share/icons/hicolor/128x128/apps/io.github.rhonaldjr.SnapInfo.png
+    dst: /usr/share/icons/hicolor/128x128/apps/io.github.rhonaldjr.SnapInfo.png
+  - src: ./usr/share/icons/hicolor/256x256/apps/io.github.rhonaldjr.SnapInfo.png
+    dst: /usr/share/icons/hicolor/256x256/apps/io.github.rhonaldjr.SnapInfo.png
+  - src: ./usr/share/icons/hicolor/512x512/apps/io.github.rhonaldjr.SnapInfo.png
+    dst: /usr/share/icons/hicolor/512x512/apps/io.github.rhonaldjr.SnapInfo.png
+  - src: ./usr/share/doc/snapinfo/README.md
+    dst: /usr/share/doc/snapinfo/README.md
+  - src: ./usr/share/doc/snapinfo/LICENSE
+    dst: /usr/share/doc/snapinfo/copyright
+
+# The binary links only libc/libm/libgcc; graphics, X11/Wayland and D-Bus are
+# loaded at runtime, so they are recommendations.
+depends:
+  - libc6 (>= 2.35)
+  - libgcc-s1
+recommends:
+  - libegl1
+  - libgl1
+  - libxkbcommon0
+  - libwayland-client0
+  - libx11-6
+  - libxcursor1
+  - libxi6
+  - libxrandr2
+  - libdbus-1-3
+  - xdg-desktop-portal
+
+overrides:
+  rpm:
+    depends:
+      - glibc >= 2.35
+      - libgcc
+    recommends:
+      - mesa-libEGL
+      - libxkbcommon
+      - libwayland-client
+      - libX11
+      - libXcursor
+      - libXi
+      - libXrandr
+      - dbus-libs
+      - xdg-desktop-portal

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.rhonaldjr.SnapInfo</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>SnapInfo</name>
+  <summary>Preview photos and view their EXIF information</summary>
+  <description>
+    <p>
+      SnapInfo is a simple, fast and secure photo metadata viewer. Open one or more
+      photographs, or a whole folder, and see a preview together with the camera, lens
+      and exposure details recorded in each file.
+    </p>
+    <ul>
+      <li>JPEG, PNG, TIFF, WebP, HEIF and camera RAW (CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2, PEF…)</li>
+      <li>Metadata grouped by Camera &amp; Lens, Exposure, Date &amp; Time, GPS and more</li>
+      <li>Slideshow with filmstrip and per-photo metadata</li>
+      <li>Built-in kamadak-exif engine, or ExifTool for manufacturer maker notes</li>
+      <li>Read-only, memory-safe parsing; no telemetry</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.rhonaldjr.SnapInfo.desktop</launchable>
+  <url type="homepage">https://github.com/rhonaldjr/exifviewer</url>
+  <url type="bugtracker">https://github.com/rhonaldjr/exifviewer/issues</url>
+  <developer id="io.github.rhonaldjr">
+    <name>Akrogoniaios Technologies Corp.</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <categories>
+    <category>Graphics</category>
+    <category>Photography</category>
+  </categories>
+  <provides>
+    <binary>snapinfo</binary>
+  </provides>
+</component>
