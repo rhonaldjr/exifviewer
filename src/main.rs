@@ -3,6 +3,7 @@
 mod format;
 mod limits;
 mod metadata;
+mod preview;
 
 use clap::Parser;
 use metadata::{Backend, Group, Metadata};
@@ -24,6 +25,10 @@ struct Cli {
     /// Print metadata as JSON instead of opening a window.
     #[arg(long)]
     json: bool,
+
+    /// Write the preview of the (single) input file as PNG to this path.
+    #[arg(long, value_name = "PNG", hide = true)]
+    export_preview: Option<PathBuf>,
 
     /// Metadata engine to use.
     #[arg(long, value_enum, default_value_t = Backend::Native)]
@@ -103,9 +108,43 @@ fn run_cli(cli: &Cli) -> ExitCode {
     }
 }
 
+/// Write the preview of `input` to `out` as PNG (debugging aid).
+fn export_preview(input: &Path, out: &Path) -> Result<(), String> {
+    let data =
+        limits::read_file_limited(input, limits::MAX_FILE_SIZE).map_err(|e| e.to_string())?;
+    let format = format::FileFormat::detect(&data, input.extension().and_then(|e| e.to_str()));
+    match preview::generate(&data, format, 2560) {
+        preview::Outcome::Ready(p) => {
+            eprintln!(
+                "{:?} preview, source {}x{}, shown {}x{}",
+                p.origin,
+                p.source_size.0,
+                p.source_size.1,
+                p.image.width(),
+                p.image.height()
+            );
+            p.image.save(out).map_err(|e| e.to_string())
+        }
+        preview::Outcome::Unavailable(why) => Err(format!("No preview available: {why}")),
+    }
+}
+
 fn main() -> ExitCode {
     env_logger::init();
     let cli = Cli::parse();
+    if let Some(out) = &cli.export_preview {
+        let [input] = cli.files.as_slice() else {
+            eprintln!("snapinfo: --export-preview needs exactly one input file");
+            return ExitCode::FAILURE;
+        };
+        return match export_preview(input, out) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("snapinfo: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if cli.print || cli.json {
         if cli.files.is_empty() {
             eprintln!("snapinfo: --print/--json need at least one file");
