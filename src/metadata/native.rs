@@ -280,6 +280,7 @@ fn refine_value(f: &Field) -> Option<String> {
             };
             format!("{shown} s ({apex:.2} EV)")
         }
+        Tag::LensSpecification => lens_specification(&f.value)?,
         Tag::Orientation => {
             let o = f.value.get_uint(0)?;
             match o {
@@ -315,6 +316,40 @@ fn refine_value(f: &Field) -> Option<String> {
 }
 
 /// Format with at most `digits` decimals, dropping trailing zeros.
+/// LensSpecification: shortest and longest focal length, then the widest
+/// aperture at each. Unknown values are stored as 0/0 and left out.
+/// Gives "16–55 mm f/2.8", "56 mm f/1.2" or "18–55 mm f/3.5–5.6".
+fn lens_specification(value: &Value) -> Option<String> {
+    let Value::Rational(v) = value else {
+        return None;
+    };
+    if v.len() != 4 {
+        return None;
+    }
+    let get = |i: usize| {
+        let r = v[i];
+        (r.denom != 0 && r.num != 0)
+            .then(|| r.to_f64())
+            .filter(|x| x.is_finite() && *x > 0.0)
+    };
+    let span = |a: Option<f64>, b: Option<f64>, digits: usize| match (a, b) {
+        (Some(a), Some(b)) if trim_float(a, digits) != trim_float(b, digits) => Some(format!(
+            "{}–{}",
+            trim_float(a, digits),
+            trim_float(b, digits)
+        )),
+        (Some(x), _) | (None, Some(x)) => Some(trim_float(x, digits)),
+        (None, None) => None,
+    };
+    let focal = span(get(0), get(1), 1).map(|s| format!("{s} mm"));
+    let aperture = span(get(2), get(3), 1).map(|s| format!("f/{s}"));
+    match (focal, aperture) {
+        (Some(f), Some(a)) => Some(format!("{f} {a}")),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 fn trim_float(v: f64, digits: usize) -> String {
     let s = format!("{v:.digits$}");
     if s.contains('.') {
@@ -485,6 +520,25 @@ pub(crate) mod tests {
             "1/161 s (7.33 EV)"
         );
         assert_eq!(v(Tag::Orientation, Value::Short(vec![6])), "Rotate 90° CW");
+        let lens = |a: [(u32, u32); 4]| {
+            let rs = a.iter().map(|&(n, d)| r(n, d)).collect();
+            refine_value(&f(Tag::LensSpecification, Value::Rational(rs)))
+        };
+        let root8 = (2_828_427, 1_000_000);
+        assert_eq!(
+            lens([(16, 1), (55, 1), root8, root8]).unwrap(),
+            "16–55 mm f/2.8"
+        );
+        assert_eq!(
+            lens([(56, 1), (56, 1), (12, 10), (12, 10)]).unwrap(),
+            "56 mm f/1.2"
+        );
+        assert_eq!(
+            lens([(18, 1), (55, 1), (35, 10), (56, 10)]).unwrap(),
+            "18–55 mm f/3.5–5.6"
+        );
+        assert_eq!(lens([(50, 1), (50, 1), (0, 0), (0, 0)]).unwrap(), "50 mm");
+        assert!(lens([(0, 0), (0, 0), (0, 0), (0, 0)]).is_none());
         assert!(refine_value(&f(Tag::Orientation, Value::Short(vec![9]))).is_none());
     }
 
