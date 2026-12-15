@@ -37,7 +37,7 @@ pub fn user_cache_dir() -> Option<PathBuf> {
     }
 }
 
-fn home() -> Option<PathBuf> {
+pub fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())

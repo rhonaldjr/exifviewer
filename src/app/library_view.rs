@@ -223,6 +223,9 @@ impl SnapInfoApp {
         use library::Reply;
         match reply {
             Reply::Folders { folders, total } => {
+                for f in &folders {
+                    self.cjk.ensure_for(&f.path.to_string_lossy());
+                }
                 self.lib.folders = folders;
                 self.lib.total = total;
                 // The selected folder was removed: show everything.
@@ -239,6 +242,11 @@ impl SnapInfoApp {
                 facets,
             } => {
                 if token == self.lib.token {
+                    let names = items.iter().map(|i| i.path.to_string_lossy());
+                    let models = facets.cameras.iter().chain(&facets.lenses);
+                    for text in names.chain(models.map(|(m, _)| m.as_str().into())) {
+                        self.cjk.ensure_for(&text);
+                    }
                     self.lib.items = items;
                     self.lib.filters.facets = *facets;
                     self.lib.listed = true;

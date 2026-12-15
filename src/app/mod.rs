@@ -3,6 +3,7 @@
 //! Design follows Nielsen's 10 usability heuristics; see
 //! `.claude/skills/snapinfo-ui-design/SKILL.md` for the rules applied here.
 
+mod fonts;
 mod gridthumbs;
 mod library_filters;
 mod library_view;
@@ -259,6 +260,8 @@ pub struct SnapInfoApp {
     /// When the slideshow was last paused, for the brief "Paused" badge.
     paused_at: Option<Instant>,
     fade: Option<slideshow::Fade>,
+    /// System CJK font, loaded when such text first appears.
+    cjk: fonts::CjkFont,
     dialog_open: bool,
     modal: Modal,
     exiftool_available: bool,
@@ -322,6 +325,7 @@ impl SnapInfoApp {
             last_advance: Instant::now(),
             paused_at: None,
             fade: None,
+            cjk: fonts::CjkFont::new(cc.egui_ctx.clone()),
             dialog_open: false,
             modal: Modal::None,
             exiftool_available,
@@ -913,7 +917,11 @@ impl SnapInfoApp {
                     metadata,
                     thumb,
                 } => {
+                    for e in &metadata.entries {
+                        self.cjk.ensure_for(&e.value);
+                    }
                     if let Some(p) = self.photos.iter().find(|p| p.id == id) {
+                        self.cjk.ensure_for(&p.path.to_string_lossy());
                         self.record(Op::Index {
                             path: p.path.clone(),
                             metadata: metadata.clone(),
