@@ -1,4 +1,4 @@
-//! ExifViewer: a simple, fast and secure EXIF viewer for Linux.
+//! SnapInfo: a simple, fast and secure EXIF viewer for Linux.
 
 use clap::Parser;
 use std::path::PathBuf;
