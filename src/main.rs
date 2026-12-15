@@ -31,9 +31,12 @@ struct Cli {
 }
 
 /// Load a file and read its metadata.
-pub fn load_metadata(path: &Path, _backend: Backend) -> Result<Metadata, String> {
+pub fn load_metadata(path: &Path, backend: Backend) -> Result<Metadata, String> {
     let data = limits::read_file_limited(path, limits::MAX_FILE_SIZE).map_err(|e| e.to_string())?;
-    Ok(metadata::read_native(path, &data))
+    match backend {
+        Backend::Native => Ok(metadata::read_native(path, &data)),
+        Backend::ExifTool => metadata::exiftool::read(path, &data),
+    }
 }
 
 fn print_text(path: &Path, md: &Metadata, out: &mut impl Write) -> std::io::Result<()> {
@@ -60,6 +63,14 @@ fn print_text(path: &Path, md: &Metadata, out: &mut impl Write) -> std::io::Resu
 }
 
 fn run_cli(cli: &Cli) -> ExitCode {
+    if cli.backend == Backend::ExifTool && !metadata::exiftool::available() {
+        eprintln!(
+            "snapinfo: ExifTool is not installed. Install it with \
+             `sudo apt install libimage-exiftool-perl` (Debian/Ubuntu) or \
+             `sudo dnf install perl-Image-ExifTool` (Fedora), or use --backend native."
+        );
+        return ExitCode::FAILURE;
+    }
     let mut failed = false;
     let mut json = Vec::new();
     let stdout = std::io::stdout();

@@ -1,5 +1,6 @@
 //! Metadata model shared by all backends, and grouping of tags for display.
 
+pub mod exiftool;
 pub mod groups;
 pub mod native;
 

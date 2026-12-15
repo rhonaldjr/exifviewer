@@ -270,6 +270,50 @@ pub fn label_override(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Turn a CamelCase tag name into words: `LensID` -> `Lens ID`,
+/// `FocalLengthIn35mmFormat` -> `Focal length in 35mm format`.
+pub fn humanize(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|j| chars[j]);
+        let next = chars.get(i + 1).copied();
+        let boundary = match prev {
+            None => false,
+            Some(p) => {
+                (c.is_uppercase() && p.is_lowercase())
+                    || (c.is_uppercase()
+                        && p.is_uppercase()
+                        && next.is_some_and(|n| n.is_lowercase()))
+                    || (c.is_ascii_digit()
+                        && p.is_alphabetic()
+                        && !cur.chars().all(|x| x.is_uppercase()))
+            }
+        };
+        if boundary && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let acronym = w.chars().filter(|c| c.is_uppercase()).count() > 1;
+            if i == 0 || acronym {
+                w.clone()
+            } else {
+                w.to_lowercase()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +327,19 @@ mod tests {
         assert_eq!(classify("MakerNote", false, false), Group::MakerNotes);
         assert_eq!(classify("XResolution", false, true), Group::Thumbnail);
         assert_eq!(classify("Tag(Exif, 1234)", false, false), Group::Other);
+    }
+
+    #[test]
+    fn humanizes_names() {
+        assert_eq!(humanize("LensID"), "Lens ID");
+        assert_eq!(humanize("ShutterCount"), "Shutter count");
+        assert_eq!(
+            humanize("FocalLengthIn35mmFormat"),
+            "Focal length in 35mm format"
+        );
+        assert_eq!(humanize("GPSLatitude"), "GPS latitude");
+        assert_eq!(humanize("ISO"), "ISO");
+        assert_eq!(humanize("AFPointsInFocus"), "AF points in focus");
     }
 
     #[test]
