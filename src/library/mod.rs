@@ -8,8 +8,9 @@
 //! on disk I/O.
 
 mod record;
+pub mod thumbs;
 
-pub use record::PhotoRecord;
+pub use record::{PhotoRecord, file_stamp};
 
 use crate::metadata::Metadata;
 use crate::paths;

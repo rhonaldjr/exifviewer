@@ -20,6 +20,23 @@ pub fn user_data_dir() -> Option<PathBuf> {
     }
 }
 
+/// Per-user cache directory for SnapInfo (e.g. `~/.cache/snapinfo`).
+/// Everything in it can be regenerated.
+pub fn user_cache_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        home().map(|h| h.join("Library/Caches/SnapInfo"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home().map(|h| h.join(".cache")))
+            .map(|d| d.join("snapinfo"))
+    }
+}
+
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)

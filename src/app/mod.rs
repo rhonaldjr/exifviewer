@@ -346,7 +346,19 @@ impl SnapInfoApp {
         if !on {
             // Dropping the writer finishes pending writes first.
             self.library = None;
+            self.loader.set_thumb_cache(None);
         } else if self.library.is_none() {
+            if let Some(cache) = library::thumbs::ThumbCache::open_default() {
+                let cache = std::sync::Arc::new(cache);
+                self.loader.set_thumb_cache(Some(cache.clone()));
+                // Keep the cache within its size limit, off the UI thread.
+                std::thread::spawn(move || {
+                    let r = cache.trim(library::thumbs::DEFAULT_MAX_BYTES);
+                    if r.files > 0 {
+                        log::info!("thumbnail cache: trimmed {} files", r.files);
+                    }
+                });
+            }
             let tx = self.events_tx.clone();
             let ctx = ctx.clone();
             self.library = Some(library::Writer::open_default(move |msg| {

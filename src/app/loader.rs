@@ -6,6 +6,10 @@
 //! on its own and never takes the application down.
 
 use crate::format::FileFormat;
+use crate::library::{
+    self,
+    thumbs::{CACHE_THUMB_SIZE, ThumbCache},
+};
 use crate::limits::MAX_FILE_SIZE;
 use crate::metadata::{self, Backend, Metadata};
 use crate::preview::{self, Origin, Outcome};
@@ -128,6 +132,8 @@ struct Shared {
     queue: Mutex<VecDeque<Job>>,
     ready: Condvar,
     generation: AtomicU64,
+    /// On-disk thumbnail cache, when the library is enabled.
+    thumbs: Mutex<Option<Arc<ThumbCache>>>,
 }
 
 /// Handle to the worker pool.
@@ -143,6 +149,7 @@ impl Loader {
             queue: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
             generation: AtomicU64::new(0),
+            thumbs: Mutex::new(None),
         });
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -158,6 +165,11 @@ impl Loader {
                 .expect("failed to start worker thread");
         }
         Loader { shared, tx, ctx }
+    }
+
+    /// Use (or stop using) the on-disk thumbnail cache.
+    pub fn set_thumb_cache(&self, cache: Option<Arc<ThumbCache>>) {
+        *self.shared.thumbs.lock().unwrap_or_else(|e| e.into_inner()) = cache;
     }
 
     /// Sender for helper threads (dialogs, exports).
@@ -363,7 +375,14 @@ fn worker(shared: &Shared, tx: &Sender<Event>, ctx: &egui::Context) {
                 ctx.request_repaint();
             }
         };
-        let outcome = catch_unwind(AssertUnwindSafe(|| run_job(&job, &send, &current)));
+        let thumbs = shared
+            .thumbs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            run_job(&job, thumbs.as_deref(), &send, &current)
+        }));
         match outcome {
             Ok(Ok(())) => {}
             Ok(Err(error)) => send(Event::Failed { id, error }),
@@ -383,7 +402,12 @@ fn worker(shared: &Shared, tx: &Sender<Event>, ctx: &egui::Context) {
 const LARGE_FILE: u64 = 256 * 1024 * 1024;
 static LARGE_FILE_GATE: Mutex<()> = Mutex::new(());
 
-fn run_job(job: &Job, send: &dyn Fn(Event), current: &dyn Fn() -> bool) -> Result<(), String> {
+fn run_job(
+    job: &Job,
+    thumbs: Option<&ThumbCache>,
+    send: &dyn Fn(Event),
+    current: &dyn Fn() -> bool,
+) -> Result<(), String> {
     let large = std::fs::metadata(&job.path).is_ok_and(|m| m.len() > LARGE_FILE);
     let _gate = large.then(|| LARGE_FILE_GATE.lock().unwrap_or_else(|e| e.into_inner()));
     if !current() {
@@ -402,10 +426,8 @@ fn run_job(job: &Job, send: &dyn Fn(Event), current: &dyn Fn() -> bool) -> Resul
             with_preview,
         } => {
             let md = metadata::read(&job.path, &data, backend);
-            let thumb = match preview::thumbnail(&data, format, THUMB_SIZE) {
-                Outcome::Ready(p) => Some(to_color_image(&p.image)),
-                Outcome::Unavailable(_) => None,
-            };
+            let thumb =
+                filmstrip_thumb(&job.path, &data, format, thumbs).map(|img| to_color_image(&img));
             send(Event::Analyzed {
                 id: job.id,
                 metadata: Box::new(md),
@@ -424,6 +446,42 @@ fn run_job(job: &Job, send: &dyn Fn(Event), current: &dyn Fn() -> bool) -> Resul
         }),
     }
     Ok(())
+}
+
+/// Thumbnail for the filmstrip, taken from (or saved to) the disk cache
+/// when it is enabled.
+fn filmstrip_thumb(
+    path: &Path,
+    data: &[u8],
+    format: FileFormat,
+    cache: Option<&ThumbCache>,
+) -> Option<image::RgbaImage> {
+    let stamp = cache.and_then(|_| library::file_stamp(path));
+    let (Some(cache), Some((size, mtime))) = (cache, stamp) else {
+        return match preview::thumbnail(data, format, THUMB_SIZE) {
+            Outcome::Ready(p) => Some(p.image),
+            Outcome::Unavailable(_) => None,
+        };
+    };
+    let big = match cache.get(path, size, mtime) {
+        Some(img) => img,
+        None => {
+            let Outcome::Ready(p) = preview::thumbnail(data, format, CACHE_THUMB_SIZE) else {
+                return None;
+            };
+            if let Err(e) = cache.put(path, size, mtime, &p.image) {
+                log::warn!("thumbnail cache: {e}");
+            }
+            p.image
+        }
+    };
+    Some(if big.width().max(big.height()) > THUMB_SIZE {
+        image::DynamicImage::ImageRgba8(big)
+            .thumbnail(THUMB_SIZE, THUMB_SIZE)
+            .to_rgba8()
+    } else {
+        big
+    })
 }
 
 fn make_preview(data: &[u8], format: FileFormat) -> PreviewResult {
