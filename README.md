@@ -132,6 +132,8 @@ Photos can come from anywhere, so SnapInfo treats every file as untrusted input:
 - ExifTool is started without a shell, with its config file disabled and a cleared environment, behind a timeout and an output size limit. Only absolute `PATH` entries are searched.
 - Dependencies are audited in CI with `cargo-deny`.
 
+**Privacy.** To build your photo library, SnapInfo remembers the photos and folders you open, with their camera, lens, date and exposure, in `~/.local/share/snapinfo/library.db`. This file stays on your computer and is readable only by you. Turn recording off with **File ▸ Remember Opened Photos**.
+
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Building from source

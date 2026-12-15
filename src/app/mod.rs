@@ -7,6 +7,7 @@ mod loader;
 
 use eframe::egui;
 
+use crate::library;
 use crate::limits::{display_path, sanitize};
 use crate::metadata::{self, Backend, Entry, Group, Metadata, exiftool};
 use crate::preview::Origin;
@@ -17,7 +18,7 @@ use egui::{
 use loader::{Event, Loader, PhotoId, PreviewResult, SUPPORTED_EXTENSIONS};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 /// Wayland app id / desktop file name.
@@ -104,6 +105,8 @@ struct Settings {
     show_filmstrip: bool,
     slideshow_secs: u32,
     include_subfolders: bool,
+    /// Record opened photos and folders in the library (off = private).
+    remember_photos: bool,
 }
 
 impl Default for Settings {
@@ -115,6 +118,7 @@ impl Default for Settings {
             show_filmstrip: true,
             slideshow_secs: 5,
             include_subfolders: false,
+            remember_photos: true,
         }
     }
 }
@@ -228,6 +232,11 @@ pub struct SnapInfoApp {
     /// Library + version of the active engine, e.g. `kamadak-exif 0.6.1`.
     engine_name: String,
     scroll_filmstrip: bool,
+    /// Background writer for the photo library; `None` when the user turned
+    /// "Remember opened photos" off.
+    library: Option<library::Writer>,
+    /// Sends events to ourselves from background threads.
+    events_tx: Sender<Event>,
     /// Debug aid: `SNAPINFO_SCREENSHOT=/path.png` saves a screenshot once
     /// loading has finished, then quits.
     screenshot: Option<(PathBuf, Instant, bool)>,
@@ -254,6 +263,7 @@ impl SnapInfoApp {
             settings.backend = Backend::Native;
         }
         let (tx, rx) = channel();
+        let events_tx = tx.clone();
         let loader = Loader::new(cc.egui_ctx.clone(), tx);
         let mut app = SnapInfoApp {
             settings,
@@ -276,10 +286,13 @@ impl SnapInfoApp {
             download_cancel: Default::default(),
             engine_name: String::new(),
             scroll_filmstrip: false,
+            library: None,
+            events_tx,
             screenshot: std::env::var_os("SNAPINFO_SCREENSHOT")
                 .map(|p| (PathBuf::from(p), Instant::now(), false)),
         };
         app.engine_name = app.settings.backend.engine_name();
+        app.set_remember(app.settings.remember_photos, &cc.egui_ctx);
         if offer_setup {
             app.modal = Modal::ExifToolSetup;
         }
@@ -315,7 +328,31 @@ impl SnapInfoApp {
             self.loader.scan(dirs, self.settings.include_subfolders);
         }
         if !files.is_empty() {
+            if let Some(lib) = &self.library {
+                for f in &files {
+                    lib.send(library::Op::Recent {
+                        path: f.clone(),
+                        kind: library::RecentKind::Photo,
+                    });
+                }
+            }
             self.add_photos(files);
+        }
+    }
+
+    /// Turn recording into the photo library on or off.
+    fn set_remember(&mut self, on: bool, ctx: &egui::Context) {
+        self.settings.remember_photos = on;
+        if !on {
+            // Dropping the writer finishes pending writes first.
+            self.library = None;
+        } else if self.library.is_none() {
+            let tx = self.events_tx.clone();
+            let ctx = ctx.clone();
+            self.library = Some(library::Writer::open_default(move |msg| {
+                let _ = tx.send(Event::Warning(msg));
+                ctx.request_repaint();
+            }));
         }
     }
 
@@ -592,6 +629,7 @@ impl SnapInfoApp {
                     }
                 }
                 Event::Status(msg) => self.info(msg),
+                Event::Warning(msg) => self.warn(msg),
                 Event::DownloadProgress(done, total) => {
                     if matches!(self.setup, Setup::Downloading { .. }) {
                         self.setup = Setup::Downloading { done, total };
@@ -655,6 +693,16 @@ impl SnapInfoApp {
                             }
                         ));
                     }
+                    // Folders that could not be read are not remembered.
+                    let readable = res.errors.is_empty() || !res.files.is_empty();
+                    if let (Some(lib), true) = (&self.library, readable) {
+                        for dir in &res.dirs {
+                            lib.send(library::Op::Folder {
+                                path: dir.clone(),
+                                recursive: res.recursive,
+                            });
+                        }
+                    }
                     self.add_photos(res.files);
                 }
                 Event::Progress { id, done, total } => {
@@ -678,6 +726,14 @@ impl SnapInfoApp {
                     metadata,
                     thumb,
                 } => {
+                    if let (Some(lib), Some(p)) =
+                        (&self.library, self.photos.iter().find(|p| p.id == id))
+                    {
+                        lib.send(library::Op::Index {
+                            path: p.path.clone(),
+                            metadata: metadata.clone(),
+                        });
+                    }
                     if let Some(p) = self.photo_mut(id) {
                         p.metadata = Some(*metadata);
                         p.stage = Stage::Ready;
@@ -954,6 +1010,26 @@ impl SnapInfoApp {
                     .clicked()
                 {
                     self.clear_all();
+                }
+                ui.separator();
+                let mut remember = self.settings.remember_photos;
+                if ui
+                    .checkbox(&mut remember, "Remember Opened Photos")
+                    .on_hover_text(
+                        "Keep a private list of the photos and folders you open, with their \
+                         camera, lens, date and exposure, for browsing and filtering later. \
+                         Stored only on this computer. Turn off to stop recording; nothing \
+                         already stored is deleted.",
+                    )
+                    .changed()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.set_remember(remember, &ctx);
+                    self.info(if remember {
+                        "Opened photos will be remembered."
+                    } else {
+                        "Opened photos are no longer remembered."
+                    });
                 }
                 ui.separator();
                 if ui

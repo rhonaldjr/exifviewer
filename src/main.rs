@@ -5,6 +5,7 @@ mod format;
 #[cfg(test)]
 mod fuzz_tests;
 mod install;
+mod library;
 mod limits;
 mod metadata;
 mod paths;

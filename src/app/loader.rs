@@ -90,6 +90,8 @@ pub enum Event {
     Picked(Vec<PathBuf>),
     /// A message for the status bar.
     Status(String),
+    /// A problem worth a warning in the status bar.
+    Warning(String),
     /// ExifTool download progress (bytes, total if known).
     DownloadProgress(u64, Option<u64>),
     /// ExifTool download finished: engine name, or an error message.
@@ -98,6 +100,8 @@ pub enum Event {
 
 pub struct ScanResult {
     pub dirs: Vec<PathBuf>,
+    /// Whether subfolders were included.
+    pub recursive: bool,
     pub files: Vec<PathBuf>,
     pub skipped: usize,
     pub truncated: bool,
@@ -245,6 +249,7 @@ impl Loader {
             let result = catch_unwind(AssertUnwindSafe(|| scan_dirs(&dirs, recursive, &tx, &ctx)))
                 .unwrap_or_else(|_| ScanResult {
                     dirs: dirs.clone(),
+                    recursive,
                     files: Vec::new(),
                     skipped: 0,
                     truncated: false,
@@ -267,6 +272,7 @@ fn scan_dirs(
 ) -> ScanResult {
     let mut res = ScanResult {
         dirs: dirs.to_vec(),
+        recursive,
         files: Vec::new(),
         skipped: 0,
         truncated: false,
