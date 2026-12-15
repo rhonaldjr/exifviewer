@@ -98,6 +98,61 @@ pub fn generate(data: &[u8], format: FileFormat, max_dim: u32) -> Outcome {
     })
 }
 
+/// Build a small thumbnail quickly. Prefers the smallest embedded JPEG that
+/// is still at least half of `size` (EXIF thumbnails, RAW previews) and
+/// falls back to decoding the whole image.
+pub fn thumbnail(data: &[u8], format: FileFormat, size: u32) -> Outcome {
+    let mut candidates = match format {
+        FileFormat::Jpeg => jpeg_exif_tiff(data)
+            .map(|base| {
+                tiff::embedded_jpegs(&data[base..])
+                    .into_iter()
+                    .map(|r| r.start + base..r.end + base)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => embedded_candidates(data, format),
+    };
+    candidates.sort_by_key(|r| r.len());
+    if !candidates.is_empty() {
+        let hint = orientation_hint(data, format).unwrap_or(Orientation::NoTransforms);
+        for range in candidates.into_iter().take(MAX_CANDIDATES) {
+            if let Ok((img, own)) = decode(&data[range], ImageFormat::Jpeg)
+                && img.width().max(img.height()) >= size / 2
+            {
+                let orient = if own != Orientation::NoTransforms {
+                    own
+                } else {
+                    hint
+                };
+                return finish(img, orient, size, Origin::Embedded);
+            }
+        }
+    }
+    generate(data, format, size)
+}
+
+/// Offset of the TIFF header inside a JPEG's APP1 "Exif" segment.
+fn jpeg_exif_tiff(data: &[u8]) -> Option<usize> {
+    let mut pos = 2usize;
+    for _ in 0..64 {
+        let marker = data.get(pos..pos + 2)?;
+        if marker[0] != 0xFF {
+            return None;
+        }
+        // Start of scan or end of image: no more metadata segments.
+        if matches!(marker[1], 0xDA | 0xD9) {
+            return None;
+        }
+        let len = u16::from_be_bytes(data.get(pos + 2..pos + 4)?.try_into().ok()?) as usize;
+        if marker[1] == 0xE1 && data.get(pos + 4..pos + 10) == Some(b"Exif\0\0") {
+            return Some(pos + 10);
+        }
+        pos = pos.checked_add(2 + len)?;
+    }
+    None
+}
+
 fn limits() -> Limits {
     let mut l = Limits::default();
     l.max_image_width = Some(MAX_DIMENSION);
@@ -273,6 +328,31 @@ mod tests {
             generate(b"\0\0\0\x18ftypheic", FileFormat::Heif, 100),
             Outcome::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn thumbnail_prefers_small_embedded_jpeg() {
+        // RAF whose embedded JPEG is small: thumbnail must come from it.
+        let j = jpeg(120, 80);
+        let mut raf = b"FUJIFILMCCD-RAW 0201FF383501".to_vec();
+        raf.resize(100, 0);
+        raf[84..88].copy_from_slice(&100u32.to_be_bytes());
+        raf[88..92].copy_from_slice(&(j.len() as u32).to_be_bytes());
+        raf.extend_from_slice(&j);
+        let Outcome::Ready(p) = thumbnail(&raf, FileFormat::Raf, 100) else {
+            panic!("expected thumbnail");
+        };
+        assert_eq!(p.image.dimensions(), (100, 67));
+        // Plain JPEG without EXIF falls back to a full decode.
+        let Outcome::Ready(p) = thumbnail(&jpeg(300, 300), FileFormat::Jpeg, 100) else {
+            panic!("expected thumbnail");
+        };
+        assert_eq!(p.origin, Origin::Decoded);
+        assert_eq!(
+            jpeg_exif_tiff(b"\xFF\xD8\xFF\xE1\x00\x10Exif\0\0II*\0"),
+            Some(12)
+        );
+        assert_eq!(jpeg_exif_tiff(b"\xFF\xD8\xFF\xE1\xFF"), None);
     }
 
     #[test]

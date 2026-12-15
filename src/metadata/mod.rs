@@ -5,13 +5,13 @@ pub mod groups;
 pub mod native;
 
 use crate::format::FileFormat;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub use groups::Group;
 
 /// Which engine produced the metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     /// Built-in pure-Rust parser.
@@ -163,6 +163,22 @@ fn thousands(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// Read metadata with the chosen backend. If ExifTool cannot be used, the
+/// built-in parser is used instead and a warning explains why.
+pub fn read(path: &Path, data: &[u8], backend: Backend) -> Metadata {
+    match backend {
+        Backend::Native => read_native(path, data),
+        Backend::ExifTool => exiftool::read(path, data).unwrap_or_else(|e| {
+            let mut md = read_native(path, data);
+            md.warnings.insert(
+                0,
+                format!("ExifTool could not be used ({e}); showing built-in results."),
+            );
+            md
+        }),
+    }
 }
 
 /// Read metadata from an in-memory file with the native backend.

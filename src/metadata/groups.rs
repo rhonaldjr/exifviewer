@@ -1,9 +1,9 @@
 //! Assignment of tags to display groups, and their order within a group.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Display groups, in the order they are shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Group {
     Camera,
     Lens,

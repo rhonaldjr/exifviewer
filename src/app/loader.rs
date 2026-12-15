@@ -1,0 +1,497 @@
+//! Background loading: folder scanning, file reading with byte progress,
+//! metadata extraction, thumbnails and previews.
+//!
+//! Work runs on a small worker pool so the UI never blocks. Every job is
+//! wrapped in `catch_unwind`: a file that triggers a bug in a parser fails
+//! on its own and never takes the application down.
+
+use crate::format::FileFormat;
+use crate::limits::MAX_FILE_SIZE;
+use crate::metadata::{self, Backend, Metadata};
+use crate::preview::{self, Origin, Outcome};
+use eframe::egui::{self, ColorImage};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub type PhotoId = u64;
+
+/// Longest side of filmstrip thumbnails, in pixels.
+pub const THUMB_SIZE: u32 = 160;
+/// Longest side of slide previews, in pixels.
+pub const PREVIEW_SIZE: u32 = 2560;
+/// Maximum number of photos taken from one folder scan.
+pub const MAX_FOLDER_FILES: usize = 5000;
+/// Maximum folder depth followed when subfolders are included.
+pub const MAX_SCAN_DEPTH: usize = 16;
+
+/// File extensions offered in dialogs and picked up from folders.
+pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "png", "tif", "tiff", "webp", "gif", "bmp", "heic", "heif", "avif",
+    "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "rw2", "raw", "rwl",
+    "pef", "srw", "3fr", "erf", "kdc", "dcr", "mos", "mef", "iiq", "x3f",
+];
+
+pub fn is_supported(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SUPPORTED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// A decoded preview ready to upload as a texture.
+pub struct PreviewImage {
+    pub image: ColorImage,
+    pub source_size: (u32, u32),
+    pub origin: Origin,
+}
+
+pub enum PreviewResult {
+    Ready(PreviewImage),
+    Unavailable(String),
+}
+
+/// Messages from the workers to the UI.
+pub enum Event {
+    /// Bytes of a file read so far.
+    Progress {
+        id: PhotoId,
+        done: u64,
+        total: u64,
+    },
+    /// Reading finished; now parsing metadata / decoding.
+    Analyzing {
+        id: PhotoId,
+    },
+    Analyzed {
+        id: PhotoId,
+        metadata: Box<Metadata>,
+        thumb: Option<ColorImage>,
+    },
+    Preview {
+        id: PhotoId,
+        result: PreviewResult,
+    },
+    Failed {
+        id: PhotoId,
+        error: String,
+    },
+    ScanProgress {
+        dir: PathBuf,
+        found: usize,
+    },
+    ScanDone(ScanResult),
+    /// Files or folders chosen in a dialog.
+    Picked(Vec<PathBuf>),
+    /// A message for the status bar.
+    Status(String),
+}
+
+pub struct ScanResult {
+    pub dirs: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+    pub skipped: usize,
+    pub truncated: bool,
+    pub errors: Vec<String>,
+}
+
+enum JobKind {
+    /// Metadata + thumbnail (+ preview if `with_preview`).
+    Analyze {
+        backend: Backend,
+        with_preview: bool,
+    },
+    Preview,
+}
+
+struct Job {
+    id: PhotoId,
+    path: PathBuf,
+    kind: JobKind,
+    generation: u64,
+}
+
+struct Shared {
+    queue: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+    generation: AtomicU64,
+}
+
+/// Handle to the worker pool.
+pub struct Loader {
+    shared: Arc<Shared>,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+}
+
+impl Loader {
+    pub fn new(ctx: egui::Context, tx: Sender<Event>) -> Self {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            generation: AtomicU64::new(0),
+        });
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4);
+        for i in 0..workers {
+            let shared = shared.clone();
+            let tx = tx.clone();
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name(format!("snapinfo-worker-{i}"))
+                .spawn(move || worker(&shared, &tx, &ctx))
+                .expect("failed to start worker thread");
+        }
+        Loader { shared, tx, ctx }
+    }
+
+    /// Sender for helper threads (dialogs, exports).
+    pub fn sender(&self) -> (Sender<Event>, egui::Context) {
+        (self.tx.clone(), self.ctx.clone())
+    }
+
+    fn push(&self, job: Job, urgent: bool) {
+        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if urgent {
+            q.push_front(job);
+        } else {
+            q.push_back(job);
+        }
+        self.shared.ready.notify_one();
+    }
+
+    fn generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::SeqCst)
+    }
+
+    /// Queue metadata + thumbnail extraction.
+    pub fn analyze(&self, id: PhotoId, path: PathBuf, backend: Backend, current: bool) {
+        let job = Job {
+            id,
+            path,
+            kind: JobKind::Analyze {
+                backend,
+                with_preview: current,
+            },
+            generation: self.generation(),
+        };
+        self.push(job, current);
+    }
+
+    /// Queue a full-size preview; `urgent` puts it ahead of everything else.
+    pub fn preview(&self, id: PhotoId, path: PathBuf, urgent: bool) {
+        let job = Job {
+            id,
+            path,
+            kind: JobKind::Preview,
+            generation: self.generation(),
+        };
+        self.push(job, urgent);
+    }
+
+    /// Drop all queued work and make running jobs stop at the next checkpoint.
+    pub fn cancel_all(&self) {
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Scan folders for supported photos on a helper thread.
+    pub fn scan(&self, dirs: Vec<PathBuf>, recursive: bool) {
+        let (tx, ctx) = self.sender();
+        std::thread::spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| scan_dirs(&dirs, recursive, &tx, &ctx)))
+                .unwrap_or_else(|_| ScanResult {
+                    dirs: dirs.clone(),
+                    files: Vec::new(),
+                    skipped: 0,
+                    truncated: false,
+                    errors: vec!["Internal error while scanning the folder".into()],
+                });
+            let _ = tx.send(Event::ScanDone(result));
+            ctx.request_repaint();
+        });
+    }
+}
+
+/// Collect supported photos from `dirs`. With `recursive`, subfolders are
+/// included up to [`MAX_SCAN_DEPTH`]; symbolic links to folders and hidden
+/// folders are never followed, so link loops cannot trap the scan.
+fn scan_dirs(
+    dirs: &[PathBuf],
+    recursive: bool,
+    tx: &Sender<Event>,
+    ctx: &egui::Context,
+) -> ScanResult {
+    let mut res = ScanResult {
+        dirs: dirs.to_vec(),
+        files: Vec::new(),
+        skipped: 0,
+        truncated: false,
+        errors: Vec::new(),
+    };
+    let mut last_report = Instant::now();
+    let mut stack: Vec<(PathBuf, usize)> = dirs.iter().rev().map(|d| (d.clone(), 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        if res.truncated {
+            break;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                res.errors
+                    .push(format!("Could not open folder {}: {e}", dir.display()));
+                continue;
+            }
+        };
+        let mut found = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() {
+                if recursive && depth < MAX_SCAN_DEPTH {
+                    subdirs.push(path);
+                }
+                continue;
+            }
+            // Regular files, or symlinks that point at regular files.
+            if !(ft.is_file() || (ft.is_symlink() && path.is_file())) {
+                continue;
+            }
+            if !is_supported(&path) {
+                res.skipped += 1;
+                continue;
+            }
+            if res.files.len() + found.len() >= MAX_FOLDER_FILES {
+                res.truncated = true;
+                break;
+            }
+            found.push(path);
+            if last_report.elapsed() > Duration::from_millis(100) {
+                last_report = Instant::now();
+                let _ = tx.send(Event::ScanProgress {
+                    dir: dir.clone(),
+                    found: res.files.len() + found.len(),
+                });
+                ctx.request_repaint();
+            }
+        }
+        let key = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        found.sort_by_key(key);
+        res.files.extend(found);
+        subdirs.sort_by_key(key);
+        stack.extend(subdirs.into_iter().rev().map(|d| (d, depth + 1)));
+    }
+    res
+}
+
+fn worker(shared: &Shared, tx: &Sender<Event>, ctx: &egui::Context) {
+    loop {
+        let job = {
+            let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = q.pop_front() {
+                    break job;
+                }
+                q = shared.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let current = || shared.generation.load(Ordering::SeqCst) == job.generation;
+        if !current() {
+            continue;
+        }
+        let id = job.id;
+        let send = |ev: Event| {
+            if current() {
+                let _ = tx.send(ev);
+                ctx.request_repaint();
+            }
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| run_job(&job, &send, &current)));
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => send(Event::Failed { id, error }),
+            Err(_) => send(Event::Failed {
+                id,
+                error: "SnapInfo hit an internal error while reading this file. \
+                        Other photos are not affected."
+                    .into(),
+            }),
+        }
+    }
+}
+
+fn run_job(job: &Job, send: &dyn Fn(Event), current: &dyn Fn() -> bool) -> Result<(), String> {
+    let data = read_with_progress(&job.path, job.id, send, current)?;
+    if !current() {
+        return Ok(());
+    }
+    send(Event::Analyzing { id: job.id });
+    let ext = job.path.extension().and_then(|e| e.to_str());
+    let format = FileFormat::detect(&data, ext);
+    match job.kind {
+        JobKind::Analyze {
+            backend,
+            with_preview,
+        } => {
+            let md = metadata::read(&job.path, &data, backend);
+            let thumb = match preview::thumbnail(&data, format, THUMB_SIZE) {
+                Outcome::Ready(p) => Some(to_color_image(&p.image)),
+                Outcome::Unavailable(_) => None,
+            };
+            send(Event::Analyzed {
+                id: job.id,
+                metadata: Box::new(md),
+                thumb,
+            });
+            if with_preview && current() {
+                send(Event::Preview {
+                    id: job.id,
+                    result: make_preview(&data, format),
+                });
+            }
+        }
+        JobKind::Preview => send(Event::Preview {
+            id: job.id,
+            result: make_preview(&data, format),
+        }),
+    }
+    Ok(())
+}
+
+fn make_preview(data: &[u8], format: FileFormat) -> PreviewResult {
+    match preview::generate(data, format, PREVIEW_SIZE) {
+        Outcome::Ready(p) => PreviewResult::Ready(PreviewImage {
+            image: to_color_image(&p.image),
+            source_size: p.source_size,
+            origin: p.origin,
+        }),
+        Outcome::Unavailable(why) => PreviewResult::Unavailable(why),
+    }
+}
+
+fn to_color_image(img: &image::RgbaImage) -> ColorImage {
+    ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+}
+
+/// Read a file in chunks, reporting progress, within the size limit.
+fn read_with_progress(
+    path: &Path,
+    id: PhotoId,
+    send: &dyn Fn(Event),
+    current: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, String> {
+    const CHUNK: usize = 1024 * 1024;
+    let display = path.display();
+    let file = File::open(path).map_err(|e| friendly_io(&display.to_string(), &e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| friendly_io(&display.to_string(), &e))?;
+    if !meta.is_file() {
+        return Err(format!("{display} is not a regular file."));
+    }
+    let total = meta.len();
+    if total > MAX_FILE_SIZE {
+        return Err(format!(
+            "This file is {}, larger than the {} SnapInfo opens. \
+             The limit protects your system from runaway memory use.",
+            metadata::human_size(total),
+            metadata::human_size(MAX_FILE_SIZE)
+        ));
+    }
+    let mut buf = Vec::with_capacity(total as usize);
+    let mut reader = file.take(MAX_FILE_SIZE + 1);
+    let mut chunk = vec![0u8; CHUNK];
+    let mut last = Instant::now();
+    send(Event::Progress { id, done: 0, total });
+    loop {
+        if !current() {
+            return Err("Cancelled".into());
+        }
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| friendly_io(&display.to_string(), &e))?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() as u64 > MAX_FILE_SIZE {
+            return Err("The file grew beyond the size limit while being read.".into());
+        }
+        if last.elapsed() > Duration::from_millis(40) {
+            last = Instant::now();
+            send(Event::Progress {
+                id,
+                done: buf.len() as u64,
+                total,
+            });
+        }
+    }
+    Ok(buf)
+}
+
+fn friendly_io(path: &str, e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        NotFound => format!("{path} no longer exists. It may have been moved or deleted."),
+        PermissionDenied => {
+            format!("You do not have permission to read {path}. Check the file's permissions.")
+        }
+        _ => format!("Could not read {path}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_extensions() {
+        assert!(is_supported(Path::new("a/B.JPG")));
+        assert!(is_supported(Path::new("x.cr3")));
+        assert!(!is_supported(Path::new("notes.txt")));
+        assert!(!is_supported(Path::new("noext")));
+    }
+
+    #[test]
+    fn scans_folder_and_skips_hidden_and_unsupported() {
+        let dir = std::env::temp_dir().join(format!("snapinfo-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["b.jpg", "a.NEF", ".hidden.jpg", "readme.txt"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/c.png"), b"x").unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+        let ctx = egui::Context::default();
+        let flat = scan_dirs(std::slice::from_ref(&dir), false, &tx, &ctx);
+        assert_eq!(flat.files.len(), 2);
+        let res = scan_dirs(std::slice::from_ref(&dir), true, &tx, &ctx);
+        let names: Vec<_> = res
+            .files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        // Subfolder included once; the symlink loop is not followed.
+        assert_eq!(names, vec!["a.NEF", "b.jpg", "c.png"]);
+        assert_eq!(res.skipped, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

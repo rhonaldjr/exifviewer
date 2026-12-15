@@ -1,5 +1,6 @@
 //! SnapInfo: a simple, fast and secure EXIF viewer for Linux.
 
+mod app;
 mod format;
 mod limits;
 mod metadata;
@@ -30,18 +31,16 @@ struct Cli {
     #[arg(long, value_name = "PNG", hide = true)]
     export_preview: Option<PathBuf>,
 
-    /// Metadata engine to use.
-    #[arg(long, value_enum, default_value_t = Backend::Native)]
-    backend: Backend,
+    /// Metadata engine to use (default: built-in kamadak-exif, or the
+    /// engine last chosen in the window).
+    #[arg(long, value_enum)]
+    backend: Option<Backend>,
 }
 
 /// Load a file and read its metadata.
 pub fn load_metadata(path: &Path, backend: Backend) -> Result<Metadata, String> {
     let data = limits::read_file_limited(path, limits::MAX_FILE_SIZE).map_err(|e| e.to_string())?;
-    match backend {
-        Backend::Native => Ok(metadata::read_native(path, &data)),
-        Backend::ExifTool => metadata::exiftool::read(path, &data),
-    }
+    Ok(metadata::read(path, &data, backend))
 }
 
 fn print_text(path: &Path, md: &Metadata, out: &mut impl Write) -> std::io::Result<()> {
@@ -68,7 +67,7 @@ fn print_text(path: &Path, md: &Metadata, out: &mut impl Write) -> std::io::Resu
 }
 
 fn run_cli(cli: &Cli) -> ExitCode {
-    if cli.backend == Backend::ExifTool && !metadata::exiftool::available() {
+    if cli.backend == Some(Backend::ExifTool) && !metadata::exiftool::available() {
         eprintln!(
             "snapinfo: ExifTool is not installed. Install it with \
              `sudo apt install libimage-exiftool-perl` (Debian/Ubuntu) or \
@@ -81,7 +80,7 @@ fn run_cli(cli: &Cli) -> ExitCode {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     for path in &cli.files {
-        match load_metadata(path, cli.backend) {
+        match load_metadata(path, cli.backend.unwrap_or_default()) {
             Ok(md) if cli.json => json.push(serde_json::json!({
                 "file": path.display().to_string(),
                 "metadata": md,
@@ -152,6 +151,11 @@ fn main() -> ExitCode {
         }
         return run_cli(&cli);
     }
-    log::info!("GUI not yet implemented; use --print");
-    ExitCode::SUCCESS
+    match app::run(cli.files, cli.backend) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("snapinfo: could not open the window: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

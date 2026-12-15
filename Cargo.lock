@@ -2415,6 +2415,7 @@ dependencies = [
  "anyhow",
  "clap",
  "eframe",
+ "egui",
  "env_logger",
  "image",
  "kamadak-exif",
