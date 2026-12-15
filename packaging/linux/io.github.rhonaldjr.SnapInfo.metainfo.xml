@@ -34,6 +34,15 @@
     <binary>snapinfo</binary>
   </provides>
   <releases>
+    <release version="0.4.0" date="2026-12-15">
+      <description>
+        <p>SnapInfo prepares the next photos in the background, so stepping through a shoot
+          or playing a slideshow shows each photo at once. On hard drives the photo you are
+          looking at is read first. Chinese, Japanese and Korean text is shown using a system
+          font, large DNG and TIFF files use far less memory, and the lens specification
+          reads like "16–55 mm f/2.8".</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-15">
       <description>
         <p>Large RAW files open many times faster: SnapInfo now reads only the parts of a file
