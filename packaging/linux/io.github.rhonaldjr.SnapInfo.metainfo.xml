@@ -22,6 +22,20 @@
   <launchable type="desktop-id">io.github.rhonaldjr.SnapInfo.desktop</launchable>
   <url type="homepage">https://github.com/rhonaldjr/exifviewer</url>
   <url type="bugtracker">https://github.com/rhonaldjr/exifviewer/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>A photo with its camera and lens details</caption>
+      <image>https://raw.githubusercontent.com/rhonaldjr/exifviewer/main/docs/screenshots/viewer.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Slideshow with a countdown to the next photo</caption>
+      <image>https://raw.githubusercontent.com/rhonaldjr/exifviewer/main/docs/screenshots/slideshow.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Photo library with filters</caption>
+      <image>https://raw.githubusercontent.com/rhonaldjr/exifviewer/main/docs/screenshots/library.png</image>
+    </screenshot>
+  </screenshots>
   <developer id="io.github.rhonaldjr">
     <name>Akrogoniaios Technologies Corp.</name>
   </developer>

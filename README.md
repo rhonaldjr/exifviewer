@@ -24,7 +24,15 @@ Open one or more photographs (JPEG, PNG, TIFF, WebP, HEIF or camera RAW), see a 
 
 ## Screenshots
 
-*Screenshots will be added with the first release.*
+![A photo with its camera and lens details, and the filmstrip of the folder](docs/screenshots/viewer.png)
+
+| Slideshow with countdown | Library with filters |
+|---|---|
+| ![Slideshow with a countdown to the next photo in the corner](docs/screenshots/slideshow.png) | ![Library grid with the folder list and the camera, lens, date and exposure filters](docs/screenshots/library.png) |
+
+![Start screen with Open Photos, Open Folder and the recently opened photos](docs/screenshots/welcome.png)
+
+*The photos in these screenshots are generated landscapes with made-up camera details, not real photographs. Make your own with `cargo run --release --example sample_photos -- <folder>`.*
 
 ## Why not just ExifTool?
 
