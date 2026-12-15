@@ -4,7 +4,7 @@
 
 Open one or more photographs (JPEG, PNG, TIFF, WebP, HEIF or camera RAW), see a preview, and browse their metadata, neatly grouped. SnapInfo opens on the information photographers look for first: **camera and lens**. One click switches to exposure settings, date & time, GPS location, image details or the full tag list.
 
-> **Status:** early development. Track progress in [GitHub Issues](https://github.com/rhonaldjr/exifviewer/issues).
+> **Status:** early development: the first release is being prepared. Track progress in [GitHub Issues](https://github.com/rhonaldjr/exifviewer/issues).
 
 ---
 
@@ -14,11 +14,16 @@ Open one or more photographs (JPEG, PNG, TIFF, WebP, HEIF or camera RAW), see a 
 - **Previews**: JPEG/PNG/TIFF/WebP are decoded directly. RAW files show the JPEG preview the camera embedded in the file. If no preview can be produced, SnapInfo says *"No preview available"* and still shows the metadata.
 - **Grouped metadata**: Camera · Lens · Exposure · Date & Time · Image · GPS · Description · Maker Notes · Other. Opens on *Camera & Lens*.
 - **Readable values**: `1/250 s`, `f/2.8`, `ISO 400`, `50 mm`, GPS coordinates as decimal degrees. The raw values are still available.
-- **Multiple files**: open several photos at once (file dialog, drag & drop or command line) and step through them with the arrow keys.
+- **Folders and slideshows**: open several photos at once (file dialog, drag & drop or command line), or a whole folder, optionally with its subfolders. Step through them with the arrow keys or play them as a slideshow, with each photo's metadata alongside it.
+- **Always tells you what's happening**: progress while a folder is scanned, a "Loading photos: 12 of 140" bar for large batches and a byte-by-byte progress bar for big RAW files. Any loading can be cancelled.
 - **Search, copy, export**: filter tags by name or value, copy values to the clipboard, and export a file's metadata as JSON.
 - **Two metadata engines, switchable at any time**: the built-in **kamadak-exif** (default) or **ExifTool** for manufacturer *maker notes* (lens IDs, shutter count, focus details…). The active library and its version are always shown (e.g. `Engine: kamadak-exif 0.6.2` or `ExifTool 13.69`). Release packages include ExifTool and its own Perl runtime. If ExifTool isn't available, SnapInfo offers a one-click, checksum-verified download.
 - **Command line mode**: `snapinfo --print photo.jpg` prints grouped metadata (or `--json`) without opening a window. This is handy in scripts.
-- **Native Linux app**: a single binary, packaged as `.deb`, `.rpm` and AppImage. Works on both Wayland and X11.
+- **Native Linux app**: a single binary, packaged as `.deb`, `.rpm` and AppImage for x86_64 and ARM64. Works on COSMIC, GNOME, KDE Plasma, XFCE and other desktops, on Wayland and X11. File dialogs use your desktop's own (XDG portal).
+
+## Screenshots
+
+*Screenshots will be added with the first release.*
 
 ## Why not just ExifTool?
 
@@ -34,6 +39,8 @@ Open one or more photographs (JPEG, PNG, TIFF, WebP, HEIF or camera RAW), see a 
 
 SnapInfo reads standard metadata itself with the pure-Rust [`kamadak-exif`](https://crates.io/crates/kamadak-exif) library. When you need every vendor-specific detail, switch the engine to ExifTool (toolbar ▸ *Engine*, or the *Metadata* menu): SnapInfo runs ExifTool safely in the background and shows its results in the same grouped view.
 
+**Which engine should I use?** Stay on the built-in engine for everyday use: it starts instantly and covers camera, lens, exposure, date and GPS data for every supported format. Switch to ExifTool when you need manufacturer details such as the lens name on some RAW files, shutter count, focus points or film simulation. The choice is remembered.
+
 ExifTool is found in this order:
 1. the copy bundled with the SnapInfo package (ExifTool + Perl runtime),
 2. a copy SnapInfo downloaded for you (`~/.local/share/snapinfo/exiftool/`, run with your system Perl),
@@ -41,7 +48,16 @@ ExifTool is found in this order:
 
 ## Installation
 
-Download the package for your distribution from the [latest release](https://github.com/rhonaldjr/exifviewer/releases/latest).
+Download the file for your system from the [latest release](https://github.com/rhonaldjr/exifviewer/releases/latest). `x.y.z` below stands for the version number.
+
+| System | x86_64 (most PCs) | ARM64 (e.g. Raspberry Pi 4/5, ARM laptops) |
+|---|---|---|
+| Debian, Ubuntu, Linux Mint, Pop!_OS | `snapinfo_x.y.z-1_amd64.deb` | `snapinfo_x.y.z-1_arm64.deb` |
+| Fedora, RHEL, openSUSE | `snapinfo-x.y.z-1.x86_64.rpm` | `snapinfo-x.y.z-1.aarch64.rpm` |
+| Any distribution | `SnapInfo-x.y.z-x86_64.AppImage` | `SnapInfo-x.y.z-aarch64.AppImage` |
+| Any distribution (plain archive) | `snapinfo-x.y.z-linux-x86_64.tar.gz` | `snapinfo-x.y.z-linux-aarch64.tar.gz` |
+
+Not sure which you have? `uname -m` prints `x86_64` or `aarch64`. Packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later).
 
 **Debian / Ubuntu / Linux Mint / Pop!_OS**
 ```bash
@@ -50,18 +66,31 @@ sudo apt install ./snapinfo_*_amd64.deb
 
 **Fedora / RHEL / openSUSE**
 ```bash
-sudo dnf install ./snapinfo-*.x86_64.rpm
+sudo dnf install ./snapinfo-*.x86_64.rpm      # openSUSE: sudo zypper install ./snapinfo-*.rpm
 ```
 
-**Any distribution (AppImage)**
+**AppImage (any distribution, no installation)**
 ```bash
 chmod +x SnapInfo-*-x86_64.AppImage
 ./SnapInfo-*-x86_64.AppImage
 ```
+If it reports that FUSE is missing, run it with `--appimage-extract-and-run`, or install your distribution's `fuse` package.
 
-Every release includes a `SHA256SUMS` file. Check your download with `sha256sum -c SHA256SUMS --ignore-missing`.
+After installing the deb or rpm, SnapInfo appears in your application menu, and `snapinfo` is available in the terminal.
 
-The packages already include ExifTool. If you built SnapInfo from source, choose *ExifTool* in the app and click **Download and Install**, or run `snapinfo --install-exiftool`.
+**Check your download.** Every release includes a `SHA256SUMS` file:
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+**ExifTool is included.** The deb, rpm, AppImage and archive all bundle ExifTool with its own Perl runtime, so there is nothing else to install. If you built SnapInfo from source, choose *ExifTool* in the app and click **Download and Install**, or run `snapinfo --install-exiftool`.
+
+**Uninstall**
+```bash
+sudo apt remove snapinfo      # Debian/Ubuntu
+sudo dnf remove snapinfo      # Fedora/RHEL
+rm -rf ~/.local/share/snapinfo   # optional: settings and any downloaded ExifTool
+```
 
 ## Usage
 
@@ -74,12 +103,22 @@ snapinfo --backend exiftool x.ARW  # use ExifTool for full maker notes
 snapinfo --install-exiftool      # download ExifTool (SHA-256 verified) for your user
 ```
 
+Opening a folder shows the photos it contains. Tick **Include subfolders** in the toolbar to scan subfolders too (hidden folders are skipped, and links to other folders are not followed). Files SnapInfo can't read are listed in the status bar; the rest still open.
+
 | Shortcut | Action |
 |---|---|
-| `Ctrl+O` | Open files |
+| `Ctrl+O` | Open photos |
+| `Ctrl+Shift+O` | Open a folder |
 | `←` / `→` | Previous / next photo |
+| `Home` / `End` | First / last photo |
+| `Space` | Play / pause slideshow |
+| `F11` | Fullscreen |
+| `Esc` | Leave fullscreen, stop the slideshow or cancel loading |
 | `Ctrl+F` | Filter tags |
+| `Ctrl+E` | Export metadata as JSON |
+| `Ctrl+W` | Close photo |
 | `Ctrl+Q` | Quit |
+| `F1` | Show all shortcuts |
 
 ## Security
 
@@ -106,6 +145,8 @@ cargo build --release
 ./target/release/snapinfo
 ```
 
+To use the ExifTool engine with a source build, run `snapinfo --install-exiftool` once (needs `perl`).
+
 Run the checks that CI runs:
 
 ```bash
@@ -115,6 +156,8 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ## Contributing
 
 Bug reports and feature requests are welcome in [Issues](https://github.com/rhonaldjr/exifviewer/issues). If a photo shows wrong or missing metadata, please mention the camera model and file format. Attach a sample file only if you are comfortable sharing it publicly, since photos may contain GPS location.
+
+To work on the code, see [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
