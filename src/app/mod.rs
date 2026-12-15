@@ -14,7 +14,7 @@ mod slideshow;
 use eframe::egui;
 
 use crate::library::{self, Op, RecentItem, RecentKind, thumbs::ThumbCache};
-use crate::limits::{display_path, sanitize};
+use crate::limits::sanitize;
 use crate::metadata::{self, Backend, Entry, Group, Metadata, exiftool};
 use crate::preview::Origin;
 use egui::{
@@ -379,6 +379,12 @@ impl SnapInfoApp {
 
     /// Open files and folders: files are added directly, folders scanned.
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        // Recent items and the library must not depend on the folder
+        // SnapInfo was started from (`snapinfo photo.jpg` in a terminal).
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|p| std::path::absolute(&p).unwrap_or(p))
+            .collect();
         if self.lib.active {
             self.show_library(false);
         }
@@ -2672,6 +2678,24 @@ fn fit(size: Vec2, bounds: Vec2) -> Vec2 {
 }
 
 /// "1 photo", "9 photos", "1,240 photos".
+/// A path for display in the window: safe to show, with the home folder
+/// written as `~` like file managers do (shorter, and screenshots do not
+/// show the user name).
+fn display_path(path: &Path) -> String {
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(crate::paths::home);
+    tilde(path, home.as_deref())
+}
+
+fn tilde(path: &Path, home: Option<&Path>) -> String {
+    let shown = match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    };
+    sanitize(&shown).into_owned()
+}
+
 fn count_of(n: u64, noun: &str) -> String {
     let digits = n.to_string();
     let mut grouped = String::new();
@@ -2831,6 +2855,28 @@ mod tests {
             Some("1/160 s  ·  f/8.0  ·  ISO 100")
         );
         assert_eq!(camera_line(&md(&[])), None);
+    }
+
+    #[test]
+    fn home_folder_is_shown_as_tilde() {
+        let home = Some(Path::new("/home/alex"));
+        assert_eq!(
+            tilde(Path::new("/home/alex/Pictures/a.jpg"), home),
+            "~/Pictures/a.jpg"
+        );
+        assert_eq!(tilde(Path::new("/home/alex"), home), "~");
+        assert_eq!(
+            tilde(Path::new("/home/alexandra/x"), home),
+            "/home/alexandra/x"
+        );
+        assert_eq!(
+            tilde(Path::new("/media/disk/b.raf"), home),
+            "/media/disk/b.raf"
+        );
+        assert_eq!(
+            tilde(Path::new("/media/a\u{202E}b"), None),
+            "/media/a\u{FFFD}b"
+        );
     }
 
     #[test]
