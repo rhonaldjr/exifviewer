@@ -5,7 +5,9 @@ pub mod groups;
 pub mod native;
 
 use crate::format::FileFormat;
+use crate::limits::sanitize;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::path::Path;
 
 pub use groups::Group;
@@ -97,6 +99,25 @@ impl Metadata {
     }
 
     /// Sort entries by group, then by importance within the group.
+    /// Replace control and bidi characters in every text field.
+    pub fn sanitize(&mut self) {
+        fn fix(s: &mut String) {
+            if let Cow::Owned(clean) = sanitize(s) {
+                *s = clean;
+            }
+        }
+        for e in &mut self.entries {
+            fix(&mut e.name);
+            fix(&mut e.label);
+            fix(&mut e.value);
+            fix(&mut e.source);
+            if let Some(raw) = &mut e.raw {
+                fix(raw);
+            }
+        }
+        self.warnings.iter_mut().for_each(fix);
+    }
+
     pub fn sort(&mut self) {
         self.entries
             .sort_by_key(|e| (e.group, groups::priority(e.group, &e.name)));
@@ -178,8 +199,11 @@ pub fn native_engine_name() -> String {
 
 /// Read metadata with the chosen backend. If ExifTool cannot be used, the
 /// built-in parser is used instead and a warning explains why.
+///
+/// All text in the result is sanitized for display (see
+/// [`crate::limits::sanitize`]), whichever backend produced it.
 pub fn read(path: &Path, data: &[u8], backend: Backend) -> Metadata {
-    match backend {
+    let mut md = match backend {
         Backend::Native => read_native(path, data),
         Backend::ExifTool => exiftool::read(path, data).unwrap_or_else(|e| {
             let mut md = read_native(path, data);
@@ -189,7 +213,9 @@ pub fn read(path: &Path, data: &[u8], backend: Backend) -> Metadata {
             );
             md
         }),
-    }
+    };
+    md.sanitize();
+    md
 }
 
 /// Read metadata from an in-memory file with the native backend.
@@ -219,6 +245,34 @@ pub fn read_native(path: &Path, data: &[u8]) -> Metadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use exif::{Tag, Value};
+    use native::tests::{f, jpeg_with_exif, tiff_blob};
+
+    #[test]
+    fn read_sanitizes_hostile_text() {
+        let fields = [
+            f(
+                Tag::Make,
+                Value::Ascii(vec![b"Evil\x1b]0;pwned\x07".to_vec()]),
+            ),
+            f(
+                Tag::Model,
+                Value::Ascii(vec!["cam\u{202E}gpj.exe".as_bytes().to_vec()]),
+            ),
+        ];
+        let jpeg = jpeg_with_exif(&tiff_blob(&fields));
+        let md = read(Path::new("a\x1b[2Jb.jpg"), &jpeg, Backend::Native);
+        for e in &md.entries {
+            assert!(
+                !e.value.chars().any(|c| c.is_control() || c == '\u{202E}'),
+                "{}: {:?}",
+                e.name,
+                e.value
+            );
+        }
+        assert_eq!(md.value("Make"), Some("Evil\u{FFFD}]0;pwned\u{FFFD}"));
+        assert_eq!(md.value("FileName"), Some("a\u{FFFD}[2Jb.jpg"));
+    }
 
     #[test]
     fn human_sizes() {

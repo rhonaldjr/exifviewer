@@ -2,6 +2,8 @@
 
 mod app;
 mod format;
+#[cfg(test)]
+mod fuzz_tests;
 mod install;
 mod limits;
 mod metadata;
@@ -47,11 +49,18 @@ struct Cli {
 /// Load a file and read its metadata.
 pub fn load_metadata(path: &Path, backend: Backend) -> Result<Metadata, String> {
     let data = limits::read_file_limited(path, limits::MAX_FILE_SIZE).map_err(|e| e.to_string())?;
-    Ok(metadata::read(path, &data, backend))
+    contain(|| metadata::read(path, &data, backend))
+}
+
+/// Run a parser, turning a panic (a bug triggered by a malformed file) into
+/// an error for that one file instead of aborting the whole run.
+fn contain<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|_| "internal error while reading this file (please report it)".to_owned())
 }
 
 fn print_text(path: &Path, md: &Metadata, out: &mut impl Write) -> std::io::Result<()> {
-    writeln!(out, "== {} ==", path.display())?;
+    writeln!(out, "== {} ==", limits::display_path(path))?;
     writeln!(out, "Engine: {}", md.engine)?;
     for group in Group::ALL {
         let entries: Vec<_> = md.group(group).collect();
@@ -99,7 +108,7 @@ fn run_cli(cli: &Cli) -> ExitCode {
                 }
             }
             Err(e) => {
-                eprintln!("snapinfo: {e}");
+                eprintln!("snapinfo: {}", limits::sanitize(&e.to_string()));
                 failed = true;
             }
         }
@@ -120,7 +129,7 @@ fn export_preview(input: &Path, out: &Path) -> Result<(), String> {
     let data =
         limits::read_file_limited(input, limits::MAX_FILE_SIZE).map_err(|e| e.to_string())?;
     let format = format::FileFormat::detect(&data, input.extension().and_then(|e| e.to_str()));
-    match preview::generate(&data, format, 2560) {
+    match contain(|| preview::generate(&data, format, 2560))? {
         preview::Outcome::Ready(p) => {
             eprintln!(
                 "{:?} preview, source {}x{}, shown {}x{}",
@@ -196,7 +205,7 @@ fn main() -> ExitCode {
         return match export_preview(input, out) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("snapinfo: {e}");
+                eprintln!("snapinfo: {}", limits::sanitize(&e.to_string()));
                 ExitCode::FAILURE
             }
         };

@@ -86,8 +86,9 @@ snapinfo --install-exiftool      # download ExifTool (SHA-256 verified) for your
 Photos can come from anywhere, so SnapInfo treats every file as untrusted input:
 
 - Parsing is done in memory-safe Rust. Container and RAW parsing code checks every offset and length and limits loops and recursion.
-- File size (2 GB) and image decoding are limited, so a malicious file cannot exhaust memory.
-- A file that crashes a parser only fails *that* file; the app keeps running.
+- File size (2 GB) and image decoding are limited, and very large files load one at a time, so a malicious file cannot exhaust memory.
+- A file that crashes a parser only fails *that* file; the app keeps running. Every parser is tested against hundreds of thousands of damaged files.
+- Control characters and Unicode direction overrides in metadata and file names are neutralised, so a file can't inject terminal escape sequences or disguise its name.
 - SnapInfo has no telemetry and never connects to the network, with one exception: when *you* ask it to download ExifTool. That download uses a fixed HTTPS URL, is checked against a SHA-256 fingerprint built into SnapInfo, and is unpacked with path-traversal protection.
 - ExifTool is started without a shell, with its config file disabled and a cleared environment, behind a timeout and an output size limit. Only absolute `PATH` entries are searched.
 - Dependencies are audited in CI with `cargo-deny`.

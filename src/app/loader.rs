@@ -281,8 +281,10 @@ fn scan_dirs(
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
             Err(e) => {
-                res.errors
-                    .push(format!("Could not open folder {}: {e}", dir.display()));
+                res.errors.push(format!(
+                    "Could not open folder {}: {e}",
+                    crate::limits::display_path(&dir)
+                ));
                 continue;
             }
         };
@@ -369,7 +371,18 @@ fn worker(shared: &Shared, tx: &Sender<Event>, ctx: &egui::Context) {
     }
 }
 
+/// Files above this size are processed one at a time: each needs roughly
+/// twice its size in memory while parsing, so several in parallel could
+/// exhaust RAM.
+const LARGE_FILE: u64 = 256 * 1024 * 1024;
+static LARGE_FILE_GATE: Mutex<()> = Mutex::new(());
+
 fn run_job(job: &Job, send: &dyn Fn(Event), current: &dyn Fn() -> bool) -> Result<(), String> {
+    let large = std::fs::metadata(&job.path).is_ok_and(|m| m.len() > LARGE_FILE);
+    let _gate = large.then(|| LARGE_FILE_GATE.lock().unwrap_or_else(|e| e.into_inner()));
+    if !current() {
+        return Ok(());
+    }
     let data = read_with_progress(&job.path, job.id, send, current)?;
     if !current() {
         return Ok(());
@@ -430,11 +443,9 @@ fn read_with_progress(
     current: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
     const CHUNK: usize = 1024 * 1024;
-    let display = path.display();
-    let file = File::open(path).map_err(|e| friendly_io(&display.to_string(), &e))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| friendly_io(&display.to_string(), &e))?;
+    let display = crate::limits::display_path(path);
+    let file = File::open(path).map_err(|e| friendly_io(&display, &e))?;
+    let meta = file.metadata().map_err(|e| friendly_io(&display, &e))?;
     if !meta.is_file() {
         return Err(format!("{display} is not a regular file."));
     }
@@ -458,7 +469,7 @@ fn read_with_progress(
         }
         let n = reader
             .read(&mut chunk)
-            .map_err(|e| friendly_io(&display.to_string(), &e))?;
+            .map_err(|e| friendly_io(&display, &e))?;
         if n == 0 {
             break;
         }

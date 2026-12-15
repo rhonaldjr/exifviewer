@@ -46,6 +46,9 @@ pub fn read(data: &[u8], format: FileFormat) -> Result<NativeOutput, String> {
             }
         }
         FileFormat::Orf | FileFormat::Rw2 => {
+            if data.len() < 8 {
+                return Err("File is too short to be a RAW image".into());
+            }
             let mut buf = data.to_vec();
             // Replace the vendor magic with the standard TIFF magic number 42.
             if buf.starts_with(b"II") {
@@ -286,7 +289,7 @@ fn refine_value(f: &Field) -> Option<String> {
             let raw = raw.trim_end_matches(['\0', ' ']);
             // "YYYY:MM:DD HH:MM:SS" -> "YYYY-MM-DD HH:MM:SS"
             let b = raw.as_bytes();
-            if b.len() >= 10 && b[4] == b':' && b[7] == b':' {
+            if b.len() >= 10 && b[..10].is_ascii() && b[4] == b':' && b[7] == b':' {
                 format!("{}-{}-{}{}", &raw[..4], &raw[5..7], &raw[8..10], &raw[10..])
             } else {
                 raw.to_owned()
@@ -530,6 +533,20 @@ pub(crate) mod tests {
         let out = read(b"\xFF\xD8\xFF\xD9", FileFormat::Jpeg).unwrap();
         assert!(out.entries.is_empty());
         assert_eq!(out.warnings.len(), 1);
+    }
+
+    #[test]
+    fn regressions_found_by_fuzzing() {
+        // Too short for the RAW magic patch.
+        assert!(read(b"II", FileFormat::Rw2).is_err());
+        assert!(read(b"", FileFormat::Orf).is_err());
+        // Multi-byte UTF-8 where the date separators are expected.
+        let fields = [f(
+            Tag::DateTimeOriginal,
+            Value::Ascii(vec!["20é:01:02 03:04:05".as_bytes().to_vec()]),
+        )];
+        let out = read(&jpeg_with_exif(&tiff_blob(&fields)), FileFormat::Jpeg).unwrap();
+        assert!(out.entries.iter().any(|e| e.name == "DateTimeOriginal"));
     }
 
     #[test]

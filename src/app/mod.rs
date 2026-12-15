@@ -7,6 +7,7 @@ mod loader;
 
 use eframe::egui;
 
+use crate::limits::{display_path, sanitize};
 use crate::metadata::{self, Backend, Entry, Group, Metadata, exiftool};
 use crate::preview::Origin;
 use egui::{
@@ -302,7 +303,7 @@ impl SnapInfoApp {
         }
         if !dirs.is_empty() {
             let label = if dirs.len() == 1 {
-                dirs[0].display().to_string()
+                display_path(&dirs[0])
             } else {
                 format!("{} folders", dirs.len())
             };
@@ -329,8 +330,8 @@ impl SnapInfoApp {
             self.next_id += 1;
             let name = path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
+                .map(|n| sanitize(&n.to_string_lossy()).into_owned())
+                .unwrap_or_else(|| display_path(&path));
             let idx = self.photos.len();
             let becomes_current = first_new.is_none();
             if becomes_current {
@@ -621,8 +622,8 @@ impl SnapInfoApp {
                     let where_ = if res.dirs.len() == 1 {
                         res.dirs[0]
                             .file_name()
-                            .map(|d| d.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| res.dirs[0].display().to_string())
+                            .map(|d| sanitize(&d.to_string_lossy()).into_owned())
+                            .unwrap_or_else(|| display_path(&res.dirs[0]))
                     } else {
                         format!("{} folders", res.dirs.len())
                     };
@@ -1140,7 +1141,7 @@ impl SnapInfoApp {
                 let place = s
                     .current
                     .as_ref()
-                    .map_or_else(|| s.label.clone(), |d| d.display().to_string());
+                    .map_or_else(|| s.label.clone(), |d| display_path(d));
                 ui.label(format!("Scanning {place}… {} photo(s) found", s.found));
             } else if self.batch_total > 0 && self.pending_count() > 0 {
                 let pending = self.pending_count();
@@ -1167,7 +1168,7 @@ impl SnapInfoApp {
                     self.status = None;
                 }
             } else if let Some(p) = self.photos.get(self.current) {
-                let mut line = p.path.display().to_string();
+                let mut line = display_path(&p.path);
                 if let Slot::Ready {
                     source_size,
                     origin,
@@ -1411,10 +1412,10 @@ impl SnapInfoApp {
         if let Some(s) = &self.scanning {
             let label = format!(
                 "Scanning {}…",
-                s.current
-                    .as_ref()
-                    .and_then(|d| d.file_name())
-                    .map_or_else(|| s.label.clone(), |n| n.to_string_lossy().into_owned())
+                s.current.as_ref().and_then(|d| d.file_name()).map_or_else(
+                    || s.label.clone(),
+                    |n| sanitize(&n.to_string_lossy()).into_owned()
+                )
             );
             let found = format!("{} photo(s) found so far", s.found);
             let mut cancel = false;
@@ -1473,7 +1474,7 @@ impl SnapInfoApp {
         };
         ui.add_space(6.0);
         ui.add(egui::Label::new(RichText::new(&p.name).heading()).truncate())
-            .on_hover_text(p.path.display().to_string());
+            .on_hover_text(display_path(&p.path));
 
         let Some(md) = &p.metadata else {
             let desc = p.stage.describe();
