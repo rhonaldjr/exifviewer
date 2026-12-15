@@ -3,6 +3,7 @@
 //! Design follows Nielsen's 10 usability heuristics; see
 //! `.claude/skills/snapinfo-ui-design/SKILL.md` for the rules applied here.
 
+mod copy;
 mod fonts;
 mod gridthumbs;
 mod library_filters;
@@ -623,10 +624,7 @@ impl SnapInfoApp {
             self.warn("Metadata for this photo is still loading.");
             return;
         };
-        let json = match serde_json::to_string_pretty(&serde_json::json!({
-            "file": photo.path.display().to_string(),
-            "metadata": md,
-        })) {
+        let json = match serde_json::to_string_pretty(&metadata::to_json_value(&photo.path, md)) {
             Ok(j) => j,
             Err(e) => {
                 self.warn(format!("Could not export: {e}"));
@@ -1038,6 +1036,10 @@ impl SnapInfoApp {
         if refresh && self.settings.remember_photos && !self.lib_refreshing() {
             self.start_refresh(None, true);
         }
+        let copy_all = ctx.input_mut(|i| i.consume_shortcut(&sc(cmd_shift, Key::C)));
+        if copy_all && !self.lib.active {
+            self.copy_metadata(ctx, self.current, copy::CopyAs::Text);
+        }
         let (open_folder, open, find, close, quit, export, help) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&sc(cmd_shift, Key::O)),
@@ -1364,7 +1366,31 @@ impl SnapInfoApp {
                     self.focus_filter = true;
                 }
             });
-            ui.menu_button("Metadata", |ui| self.backend_choices(ui));
+            ui.menu_button("Metadata", |ui| {
+                let has = self
+                    .photos
+                    .get(self.current)
+                    .is_some_and(|p| p.metadata.is_some());
+                if ui
+                    .add_enabled(
+                        has,
+                        egui::Button::new("Copy All Metadata").shortcut_text("Ctrl+Shift+C"),
+                    )
+                    .on_hover_text("Copy every tag of this photo as text, grouped like the panel")
+                    .clicked()
+                {
+                    self.copy_metadata(ui.ctx(), self.current, copy::CopyAs::Text);
+                }
+                if ui
+                    .add_enabled(has, egui::Button::new("Copy as JSON"))
+                    .on_hover_text("Copy every tag of this photo as JSON")
+                    .clicked()
+                {
+                    self.copy_metadata(ui.ctx(), self.current, copy::CopyAs::Json);
+                }
+                ui.separator();
+                self.backend_choices(ui);
+            });
             ui.menu_button("Help", |ui| {
                 if ui
                     .add(egui::Button::new("Keyboard Shortcuts").shortcut_text("F1"))
@@ -1609,6 +1635,7 @@ impl SnapInfoApp {
         let mut clicked = None;
         let mut close = None;
         let mut forget = None;
+        let mut copy_md = None;
         let thumb = Vec2::new(96.0, 72.0);
         let scroll = std::mem::take(&mut self.scroll_filmstrip);
         egui::ScrollArea::horizontal()
@@ -1685,6 +1712,16 @@ impl SnapInfoApp {
                             clicked = Some(i);
                         }
                         resp.context_menu(|ui| {
+                            if ui
+                                .add_enabled(
+                                    p.metadata.is_some(),
+                                    egui::Button::new("Copy Metadata"),
+                                )
+                                .on_hover_text("Copy every tag of this photo as text")
+                                .clicked()
+                            {
+                                copy_md = Some(i);
+                            }
                             if ui.button("Close Photo").clicked() {
                                 close = Some(i);
                             }
@@ -1707,6 +1744,10 @@ impl SnapInfoApp {
             });
         if let Some(i) = clicked {
             self.go_to(i);
+        }
+        if let Some(i) = copy_md {
+            let ctx = ui.ctx().clone();
+            self.copy_metadata(&ctx, i, copy::CopyAs::Text);
         }
         if let Some(i) = close {
             self.close_at(i);
@@ -2054,6 +2095,7 @@ impl SnapInfoApp {
         let show_groups = !filter.is_empty() || matches!(tab, Tab::All | Tab::CameraLens);
         let mut copied = None;
         let mut copy_all = false;
+        let mut copy_every: Option<copy::CopyAs> = None;
         let mut export = false;
 
         ui.weak(format!("Read with {}", md.engine)).on_hover_text(
@@ -2066,10 +2108,28 @@ impl SnapInfoApp {
                     .small_button("Export JSON…")
                     .on_hover_text("Save all metadata of this photo as JSON (Ctrl+E)")
                     .clicked();
-                copy_all = ui
-                    .small_button("📋 Copy shown")
-                    .on_hover_text("Copy the tags listed below as text")
-                    .clicked();
+                ui.menu_button("📋 Copy", |ui| {
+                    copy_all = ui
+                        .button(format!("Shown Tags ({})", entries.len()))
+                        .on_hover_text("Copy the tags listed below as text")
+                        .clicked();
+                    if ui
+                        .add(egui::Button::new("All Metadata").shortcut_text("Ctrl+Shift+C"))
+                        .on_hover_text("Copy every tag of this photo, grouped like the panel")
+                        .clicked()
+                    {
+                        copy_every = Some(copy::CopyAs::Text);
+                    }
+                    if ui
+                        .button("All as JSON")
+                        .on_hover_text("Copy every tag of this photo as JSON")
+                        .clicked()
+                    {
+                        copy_every = Some(copy::CopyAs::Json);
+                    }
+                })
+                .response
+                .on_hover_text("Copy metadata to the clipboard");
             });
         });
 
@@ -2111,10 +2171,21 @@ impl SnapInfoApp {
                                 .on_hover_text(tip);
                             let v = ui
                                 .add(egui::Label::new(&e.value).wrap().sense(Sense::click()))
-                                .on_hover_text("Click to copy");
+                                .on_hover_text("Click to copy, right-click for more");
                             if v.clicked() {
                                 copied = Some((e.label.clone(), e.value.clone()));
                             }
+                            v.context_menu(|ui| {
+                                if ui.button("Copy Value").clicked() {
+                                    copied = Some((e.label.clone(), e.value.clone()));
+                                }
+                                if ui.button("Copy Name and Value").clicked() {
+                                    copied = Some((
+                                        e.label.clone(),
+                                        format!("{}: {}", e.label, e.value),
+                                    ));
+                                }
+                            });
                             ui.end_row();
                         }
                     });
@@ -2142,6 +2213,9 @@ impl SnapInfoApp {
         if let Some((label, value)) = copied {
             ctx.copy_text(value);
             self.info(format!("Copied \"{label}\" to the clipboard."));
+        }
+        if let Some(how) = copy_every {
+            self.copy_metadata(&ctx, self.current, how);
         }
         if export {
             self.export_json();
@@ -2218,6 +2292,7 @@ impl SnapInfoApp {
                             ("F5", "Refresh the library"),
                             ("Enter / Delete", "Library: open / remove selected photos"),
                             ("Ctrl+F", "Filter tags"),
+                            ("Ctrl+Shift+C", "Copy all metadata"),
                             ("Ctrl+E", "Export metadata as JSON"),
                             ("Ctrl+W", "Close photo"),
                             ("Ctrl+Q", "Quit"),

@@ -124,6 +124,42 @@ impl Metadata {
     }
 }
 
+/// Metadata as plain text, grouped like the metadata panel: the format of
+/// `snapinfo --print` and of "Copy All Metadata".
+pub fn to_text(path: &Path, md: &Metadata) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "== {} ==", crate::limits::display_path(path));
+    let _ = writeln!(out, "Engine: {}", md.engine);
+    for group in Group::ALL {
+        let entries: Vec<_> = md.group(group).collect();
+        if entries.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "[{}]", group.label());
+        let width = entries
+            .iter()
+            .map(|e| e.label.chars().count())
+            .max()
+            .unwrap_or(0);
+        for e in entries {
+            let _ = writeln!(out, "  {:width$} : {}", e.label, e.value);
+        }
+    }
+    for w in &md.warnings {
+        let _ = writeln!(out, "  ! {w}");
+    }
+    out
+}
+
+/// Metadata as JSON, as written by `snapinfo --json` and "Export JSON".
+pub fn to_json_value(path: &Path, md: &Metadata) -> serde_json::Value {
+    serde_json::json!({
+        "file": path.display().to_string(),
+        "metadata": md,
+    })
+}
+
 /// Basic facts about the file itself (always available, even without EXIF).
 pub fn file_entries(path: &Path, data: &[u8], format: FileFormat) -> Vec<Entry> {
     let mut v = Vec::new();
@@ -272,6 +308,28 @@ mod tests {
         }
         assert_eq!(md.value("Make"), Some("Evil\u{FFFD}]0;pwned\u{FFFD}"));
         assert_eq!(md.value("FileName"), Some("a\u{FFFD}[2Jb.jpg"));
+    }
+
+    #[test]
+    fn text_and_json_cover_every_group() {
+        let tiff = tiff_blob(&[
+            f(Tag::Model, Value::Ascii(vec![b"EC-1".to_vec()])),
+            f(Tag::PhotographicSensitivity, Value::Short(vec![400])),
+        ]);
+        let path = Path::new("/photos/a.jpg");
+        let md = read_native(path, &jpeg_with_exif(&tiff));
+        let text = to_text(path, &md);
+        assert!(text.starts_with("== /photos/a.jpg ==\nEngine: kamadak-exif"));
+        assert!(text.contains("[Camera]\n  Camera model : EC-1\n"), "{text}");
+        assert!(text.contains("[Exposure]") && text.contains(": 400"));
+        assert!(text.contains("[File]"));
+        let json = to_json_value(path, &md);
+        assert_eq!(json["file"], "/photos/a.jpg");
+        assert!(
+            json["metadata"]["entries"]
+                .as_array()
+                .is_some_and(|e| e.len() >= 4)
+        );
     }
 
     #[test]

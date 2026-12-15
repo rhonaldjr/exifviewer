@@ -14,7 +14,7 @@ mod preview;
 mod source;
 
 use clap::Parser;
-use metadata::{Backend, Group, Metadata};
+use metadata::{Backend, Metadata};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -73,30 +73,6 @@ fn contain<T>(f: impl FnOnce() -> T) -> Result<T, String> {
         .map_err(|_| "internal error while reading this file (please report it)".to_owned())
 }
 
-fn print_text(path: &Path, md: &Metadata, out: &mut impl Write) -> std::io::Result<()> {
-    writeln!(out, "== {} ==", limits::display_path(path))?;
-    writeln!(out, "Engine: {}", md.engine)?;
-    for group in Group::ALL {
-        let entries: Vec<_> = md.group(group).collect();
-        if entries.is_empty() {
-            continue;
-        }
-        writeln!(out, "[{}]", group.label())?;
-        let width = entries
-            .iter()
-            .map(|e| e.label.chars().count())
-            .max()
-            .unwrap_or(0);
-        for e in entries {
-            writeln!(out, "  {:width$} : {}", e.label, e.value)?;
-        }
-    }
-    for w in &md.warnings {
-        writeln!(out, "  ! {w}")?;
-    }
-    writeln!(out)
-}
-
 fn run_cli(cli: &Cli) -> ExitCode {
     if cli.backend == Some(Backend::ExifTool) && !metadata::exiftool::available() {
         eprintln!(
@@ -112,12 +88,9 @@ fn run_cli(cli: &Cli) -> ExitCode {
     let mut out = stdout.lock();
     for path in &cli.files {
         match load_metadata(path, cli.backend.unwrap_or_default()) {
-            Ok(md) if cli.json => json.push(serde_json::json!({
-                "file": path.display().to_string(),
-                "metadata": md,
-            })),
+            Ok(md) if cli.json => json.push(metadata::to_json_value(path, &md)),
             Ok(md) => {
-                if print_text(path, &md, &mut out).is_err() {
+                if writeln!(out, "{}", metadata::to_text(path, &md)).is_err() {
                     return ExitCode::FAILURE;
                 }
             }

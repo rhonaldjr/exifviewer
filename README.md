@@ -125,6 +125,7 @@ Opening a folder shows the photos it contains. Tick **Include subfolders** in th
 | `F5` | Refresh the library |
 | `Enter` / `Delete` | Library: open / remove the selected photos (files on disk are never touched) |
 | `Ctrl+F` | Filter tags |
+| `Ctrl+Shift+C` | Copy all metadata of the photo (also in the Metadata menu, the panel's **Copy** button and the filmstrip's right-click menu) |
 | `Ctrl+E` | Export metadata as JSON |
 | `Ctrl+W` | Close photo |
 | `Ctrl+Q` | Quit |
