@@ -1,6 +1,6 @@
 //! Reading the library for the library view.
 
-use super::{Library, Stamp, path_str};
+use super::{Library, Stamp};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -53,9 +53,9 @@ pub struct FolderInfo {
 }
 
 /// SQL condition selecting photos of a folder (?1 = path, ?2 = path + "/").
-const IN_FOLDER: &str = "(folder = ?1 OR (?3 AND substr(folder, 1, length(?2)) = ?2))";
+pub(super) const IN_FOLDER: &str = "(folder = ?1 OR (?3 AND substr(folder, 1, length(?2)) = ?2))";
 
-fn prefix(p: &str) -> String {
+pub(super) fn prefix(p: &str) -> String {
     format!("{}/", p.trim_end_matches('/'))
 }
 
@@ -97,44 +97,7 @@ impl Library {
         folder: Option<(&Path, bool)>,
         sort: Sort,
     ) -> rusqlite::Result<Vec<GridItem>> {
-        let order = match sort {
-            Sort::DateTaken => "date_taken IS NULL, date_taken DESC, path",
-            Sort::Name | Sort::DateAdded => "added DESC, path",
-        };
-        let (where_, p, recursive) = match folder.and_then(|(f, r)| Some((path_str(f)?, r))) {
-            Some((p, r)) => (IN_FOLDER, p.to_owned(), r),
-            None => ("1", String::new(), false),
-        };
-        let sql = format!(
-            "SELECT path, size, mtime, missing, date_taken FROM photos
-             WHERE {where_} ORDER BY {order} LIMIT {MAX_LISTED}"
-        );
-        let mut st = self.conn.prepare_cached(&sql)?;
-        let map = |r: &rusqlite::Row| {
-            Ok(GridItem {
-                path: PathBuf::from(r.get::<_, String>(0)?),
-                size: r.get::<_, i64>(1)? as u64,
-                mtime: r.get(2)?,
-                missing: r.get(3)?,
-                date_taken: r.get(4)?,
-            })
-        };
-        let mut items: Vec<GridItem> = if folder.is_some() {
-            st.query_map(params![p, prefix(&p), recursive], map)?
-                .collect::<rusqlite::Result<_>>()?
-        } else {
-            st.query_map([], map)?.collect::<rusqlite::Result<_>>()?
-        };
-        if sort == Sort::Name {
-            let key = |i: &GridItem| {
-                i.path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_lowercase())
-                    .unwrap_or_default()
-            };
-            items.sort_by_cached_key(key);
-        }
-        Ok(items)
+        self.filtered(folder, &super::Filter::default(), sort)
     }
 
     /// Remove photos marked missing (in one folder, or everywhere).

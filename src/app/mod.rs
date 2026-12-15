@@ -4,6 +4,7 @@
 //! `.claude/skills/snapinfo-ui-design/SKILL.md` for the rules applied here.
 
 mod gridthumbs;
+mod library_filters;
 mod library_view;
 mod loader;
 
@@ -114,6 +115,7 @@ struct Settings {
     library_sort: library::Sort,
     /// Library grid cell size in pixels.
     library_thumb: f32,
+    library_filter: library::Filter,
 }
 
 impl Default for Settings {
@@ -129,6 +131,7 @@ impl Default for Settings {
             library_active: false,
             library_sort: library::Sort::DateTaken,
             library_thumb: 150.0,
+            library_filter: library::Filter::default(),
         }
     }
 }
@@ -332,6 +335,7 @@ impl SnapInfoApp {
         app.engine_name = app.settings.backend.engine_name();
         app.start_library(&cc.egui_ctx);
         app.set_remember(app.settings.remember_photos);
+        app.lib.filters.search = app.settings.library_filter.text.clone();
         if paths.is_empty() && app.settings.library_active {
             app.show_library(true);
         }
@@ -994,7 +998,11 @@ impl SnapInfoApp {
             self.open_dialog(false);
         }
         if find {
-            self.focus_filter = true;
+            if self.lib.active {
+                self.lib.filters.focus_search = true;
+            } else {
+                self.focus_filter = true;
+            }
         }
         if close {
             self.close_current();

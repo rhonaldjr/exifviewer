@@ -18,7 +18,7 @@ Open one or more photographs (JPEG, PNG, TIFF, WebP, HEIF or camera RAW), see a 
 - **Always tells you what's happening**: progress while a folder is scanned, a "Loading photos: 12 of 140" bar for large batches and a byte-by-byte progress bar for big RAW files. Any loading can be cancelled.
 - **Search, copy, export**: filter tags by name or value, copy values to the clipboard, and export a file's metadata as JSON.
 - **Two metadata engines, switchable at any time**: the built-in **kamadak-exif** (default) or **ExifTool** for manufacturer *maker notes* (lens IDs, shutter count, focus details…). The active library and its version are always shown (e.g. `Engine: kamadak-exif 0.6.2` or `ExifTool 13.69`). Release packages include ExifTool and its own Perl runtime. If ExifTool isn't available, SnapInfo offers a one-click, checksum-verified download.
-- **Photo library**: everything you open is remembered in a local library with a thumbnail grid, folders, sorting and missing-file detection. It's private, can be cleared at any time, and recording can be switched off.
+- **Photo library**: everything you open is remembered in a local library with a thumbnail grid, folders, sorting, missing-file detection and filters by camera, lens, date taken, exposure and text. It's private, can be cleared at any time, and recording can be switched off.
 - **Command line mode**: `snapinfo --print photo.jpg` prints grouped metadata (or `--json`) without opening a window. This is handy in scripts.
 - **Native Linux app**: a single binary, packaged as `.deb`, `.rpm` and AppImage for x86_64 and ARM64. Works on COSMIC, GNOME, KDE Plasma, XFCE and other desktops, on Wayland and X11. File dialogs use your desktop's own (XDG portal).
 
@@ -105,6 +105,8 @@ snapinfo --install-exiftool      # download ExifTool (SHA-256 verified) for your
 ```
 
 **Library.** Every photo you open is added to your library. Press `Ctrl+L`, or click **Library** in the toolbar, to browse it as a thumbnail grid by folder, sorted by date taken, name or date added. Double-click a photo, or press `Enter`, to open the grid's photos in the viewer and slideshow. At startup, and when you click **Refresh** (`F5`), SnapInfo checks the library folders in the background: it adds new photos, updates changed ones, and marks deleted or moved photos as *missing*. Missing photos are never removed automatically, because they may be on a drive that isn't plugged in.
+
+**Filters.** Above the grid you can narrow the library by **Camera**, **Lens**, **Date taken** (by year and month, a custom range, or "No date") and **Exposure** (ranges of ISO, aperture, shutter speed and focal length). The search box (`Ctrl+F`) finds any tag value or file name, such as "Velvia" or "Capture One". Every choice shows how many photos it would give. Photos without camera or lens data are listed as *Unknown*. Active filters appear as chips you can click to remove, and SnapInfo remembers them. The slideshow follows the filtered set.
 
 SnapInfo remembers what you open. Reopen it from **File ▸ Open Recent** or the start screen. Right-click a recent item, or a photo in the filmstrip, to remove it from the library. **File ▸ Clear History & Library…** lets you choose what to forget: the recent list, the library, cached thumbnails or settings. Your photo files are never changed.
 

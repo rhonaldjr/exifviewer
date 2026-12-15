@@ -7,12 +7,14 @@
 //! Writes happen on a background thread ([`Writer`]) so the UI never waits
 //! on disk I/O.
 
+mod filter;
 mod query;
 mod record;
 pub mod refresh;
 pub mod thumbs;
 mod writer;
 
+pub use filter::{Facets, Field, Filter, Range, valid_date};
 pub use query::{FolderInfo, GridItem, Sort};
 pub use record::{PhotoRecord, file_stamp};
 pub use writer::{Clear, Op, Reply, Writer};

@@ -48,6 +48,7 @@ pub struct LibraryView {
     refresh: Option<(usize, usize, PathBuf, u64)>,
     refresh_cancel: Arc<AtomicBool>,
     thumbs: GridThumbs,
+    pub filters: super::library_filters::FilterUi,
 }
 
 impl LibraryView {
@@ -75,6 +76,7 @@ impl LibraryView {
             refresh: None,
             refresh_cancel: Arc::default(),
             thumbs,
+            filters: Default::default(),
         }
     }
 
@@ -159,6 +161,7 @@ impl SnapInfoApp {
         self.library_cmd(Op::ListFolders);
         self.library_cmd(Op::ListPhotos {
             folder: self.lib.folder.clone(),
+            filter: Box::new(self.settings.library_filter.clone()),
             sort: self.settings.library_sort,
             token: self.lib.token,
         });
@@ -197,6 +200,16 @@ impl SnapInfoApp {
         });
     }
 
+    /// The filter changed: start from the top and list again.
+    pub(super) fn lib_filter_changed(&mut self) {
+        self.lib.selected.clear();
+        self.lib.cursor = None;
+        self.lib.anchor = None;
+        self.lib.thumbs.clear();
+        self.lib.requested.clear();
+        self.list_library();
+    }
+
     pub(super) fn lib_refreshing(&self) -> bool {
         self.lib.refresh.is_some()
     }
@@ -220,9 +233,14 @@ impl SnapInfoApp {
                     self.list_library();
                 }
             }
-            Reply::Photos { token, items } => {
+            Reply::Photos {
+                token,
+                items,
+                facets,
+            } => {
                 if token == self.lib.token {
                     self.lib.items = items;
+                    self.lib.filters.facets = *facets;
                     self.lib.listed = true;
                     let paths: HashSet<&PathBuf> = self.lib.items.iter().map(|i| &i.path).collect();
                     self.lib.selected.retain(|p| paths.contains(p));
@@ -359,7 +377,14 @@ impl SnapInfoApp {
         }
         ui.separator();
         let n = self.lib.items.len() as u64;
-        let mut text = count_of(n, "photo");
+        let mut text = if self.settings.library_filter.is_empty() {
+            count_of(n, "photo")
+        } else {
+            format!(
+                "{n} of {}",
+                count_of(self.lib.filters.facets.in_folder, "photo")
+            )
+        };
         let missing = self.lib.missing_count();
         if missing > 0 {
             text.push_str(&format!(" · {missing} missing"));
@@ -494,6 +519,25 @@ impl SnapInfoApp {
                 ui.add(egui::Spinner::new().size(32.0));
                 ui.label("Loading library…");
             });
+            return;
+        }
+        if self.lib.total > 0 {
+            self.library_filter_bar(ui);
+        }
+        let rect = ui.available_rect_before_wrap();
+        if self.lib.items.is_empty() && !self.settings.library_filter.is_empty() {
+            let mut clear = false;
+            super::centered(ui, rect, |ui| {
+                ui.label(RichText::new("No photos match these filters").heading());
+                ui.label("Remove a filter above, or clear them all.");
+                ui.add_space(8.0);
+                clear = ui.button("Clear Filters").clicked();
+            });
+            if clear {
+                self.settings.library_filter = library::Filter::default();
+                self.lib.filters.search.clear();
+                self.lib_filter_changed();
+            }
             return;
         }
         if self.lib.items.is_empty() {

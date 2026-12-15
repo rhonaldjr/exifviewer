@@ -8,7 +8,10 @@
 use super::PhotoRecord;
 use super::refresh::Summary;
 use super::thumbs::ThumbCache;
-use super::{FolderInfo, GridItem, Library, Opened, RecentItem, RecentKind, Sort, Stamp, Stats};
+use super::{
+    Facets, Filter, FolderInfo, GridItem, Library, Opened, RecentItem, RecentKind, Sort, Stamp,
+    Stats,
+};
 use crate::metadata::{self, Metadata};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,6 +63,7 @@ pub enum Op {
     /// Send [`Reply::Photos`] for a folder (path, recursive) or everything.
     ListPhotos {
         folder: Option<(PathBuf, bool)>,
+        filter: Box<Filter>,
         sort: Sort,
         /// Echoed back, so stale answers can be ignored.
         token: u64,
@@ -106,6 +110,7 @@ pub enum Reply {
     Photos {
         token: u64,
         items: Vec<GridItem>,
+        facets: Box<Facets>,
     },
     /// Photos were added, changed or removed: lists may be out of date.
     Changed,
@@ -319,18 +324,21 @@ impl Worker {
             }),
             Op::ListPhotos {
                 folder,
+                filter,
                 sort,
                 token,
-            } => self
-                .library
-                .photos(folder.as_ref().map(|(p, r)| (p.as_path(), *r)), *sort)
-                .map(|items| {
+            } => {
+                let folder = folder.as_ref().map(|(p, r)| (p.as_path(), *r));
+                self.library.filtered(folder, filter, *sort).and_then(|items| {
+                    let facets = self.library.facets(folder, filter)?;
                     (self.reply)(Reply::Photos {
                         token: *token,
                         items,
+                        facets: Box::new(facets),
                     });
-                    String::new()
-                }),
+                    Ok(String::new())
+                })
+            }
             Op::Clear(what) => self.clear(*what),
             Op::Refresh {
                 only,
