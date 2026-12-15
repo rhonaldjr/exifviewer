@@ -23,10 +23,13 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub fn label(self) -> &'static str {
+    /// Library name and version, e.g. `kamadak-exif 0.6.1` / `ExifTool 13.69`.
+    pub fn engine_name(self) -> String {
         match self {
-            Backend::Native => "Built-in",
-            Backend::ExifTool => "ExifTool",
+            Backend::Native => native_engine_name(),
+            Backend::ExifTool => exiftool::find()
+                .map(|i| i.name())
+                .unwrap_or_else(|| "ExifTool (not installed)".into()),
         }
     }
 }
@@ -66,6 +69,9 @@ impl Entry {
 pub struct Metadata {
     pub format: FileFormat,
     pub backend: Backend,
+    /// Library and version that produced the metadata, e.g.
+    /// `kamadak-exif 0.6.1` or `ExifTool 13.69`.
+    pub engine: String,
     pub entries: Vec<Entry>,
     /// Non-fatal problems (e.g. a damaged IFD that was skipped).
     pub warnings: Vec<String>,
@@ -165,6 +171,11 @@ fn thousands(n: u64) -> String {
     out
 }
 
+/// Name and version of the built-in engine, e.g. `kamadak-exif 0.6.1`.
+pub fn native_engine_name() -> String {
+    format!("kamadak-exif {}", env!("SNAPINFO_KAMADAK_VERSION"))
+}
+
 /// Read metadata with the chosen backend. If ExifTool cannot be used, the
 /// built-in parser is used instead and a warning explains why.
 pub fn read(path: &Path, data: &[u8], backend: Backend) -> Metadata {
@@ -197,6 +208,7 @@ pub fn read_native(path: &Path, data: &[u8]) -> Metadata {
     let mut md = Metadata {
         format,
         backend: Backend::Native,
+        engine: native_engine_name(),
         entries,
         warnings,
     };

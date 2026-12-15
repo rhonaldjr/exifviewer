@@ -90,6 +90,10 @@ pub enum Event {
     Picked(Vec<PathBuf>),
     /// A message for the status bar.
     Status(String),
+    /// ExifTool download progress (bytes, total if known).
+    DownloadProgress(u64, Option<u64>),
+    /// ExifTool download finished: engine name, or an error message.
+    DownloadDone(Result<String, String>),
 }
 
 pub struct ScanResult {
@@ -204,6 +208,34 @@ impl Loader {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    /// Download and install ExifTool on a helper thread.
+    pub fn download_exiftool(&self, cancel: Arc<std::sync::atomic::AtomicBool>) {
+        let (tx, ctx) = self.sender();
+        std::thread::spawn(move || {
+            let send = |ev| {
+                let _ = tx.send(ev);
+                ctx.request_repaint();
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let dest = metadata::exiftool::download_dir()
+                    .ok_or("Could not find your home folder to install ExifTool into.")?;
+                let progress = |done, total| send(Event::DownloadProgress(done, total));
+                crate::install::download_exiftool(&dest, &progress, &cancel)?;
+                match metadata::exiftool::refresh() {
+                    Some(install) => Ok(install.name()),
+                    None => {
+                        let _ = std::fs::remove_dir_all(&dest);
+                        Err("ExifTool was downloaded but could not be started. \
+                             Check that Perl works (`perl -v`)."
+                            .to_string())
+                    }
+                }
+            }))
+            .unwrap_or_else(|_| Err("Internal error while installing ExifTool.".into()));
+            send(Event::DownloadDone(result));
+        });
     }
 
     /// Scan folders for supported photos on a helper thread.

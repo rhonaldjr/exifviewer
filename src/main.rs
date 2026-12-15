@@ -2,8 +2,10 @@
 
 mod app;
 mod format;
+mod install;
 mod limits;
 mod metadata;
+mod paths;
 mod preview;
 
 use clap::Parser;
@@ -27,6 +29,11 @@ struct Cli {
     #[arg(long)]
     json: bool,
 
+    /// Download ExifTool (pinned version, SHA-256 verified) into your user
+    /// data folder so the ExifTool engine can be used. Needs Perl.
+    #[arg(long)]
+    install_exiftool: bool,
+
     /// Write the preview of the (single) input file as PNG to this path.
     #[arg(long, value_name = "PNG", hide = true)]
     export_preview: Option<PathBuf>,
@@ -45,6 +52,7 @@ pub fn load_metadata(path: &Path, backend: Backend) -> Result<Metadata, String> 
 
 fn print_text(path: &Path, md: &Metadata, out: &mut impl Write) -> std::io::Result<()> {
     writeln!(out, "== {} ==", path.display())?;
+    writeln!(out, "Engine: {}", md.engine)?;
     for group in Group::ALL {
         let entries: Vec<_> = md.group(group).collect();
         if entries.is_empty() {
@@ -128,9 +136,58 @@ fn export_preview(input: &Path, out: &Path) -> Result<(), String> {
     }
 }
 
+fn install_exiftool_cli() -> ExitCode {
+    if metadata::exiftool::system_perl().is_none() {
+        eprintln!("snapinfo: ExifTool needs Perl, which was not found. Install `perl` first.");
+        return ExitCode::FAILURE;
+    }
+    let Some(dest) = metadata::exiftool::download_dir() else {
+        eprintln!("snapinfo: could not determine your data folder (is HOME set?)");
+        return ExitCode::FAILURE;
+    };
+    eprintln!(
+        "Downloading ExifTool {} from {}\ninto {} …",
+        install::VERSION,
+        install::URL,
+        dest.display()
+    );
+    let last = std::cell::Cell::new(0u64);
+    let progress = |done: u64, total: Option<u64>| {
+        if done - last.get() >= 1_000_000 || Some(done) == total {
+            last.set(done);
+            eprint!("\r  {:.1} MB", done as f64 / 1e6);
+        }
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    match install::download_exiftool(&dest, &progress, &cancel) {
+        Ok(_) => match metadata::exiftool::refresh() {
+            Some(i) => {
+                eprintln!(
+                    "\n{} installed and verified ({}).",
+                    i.name(),
+                    i.kind.label()
+                );
+                ExitCode::SUCCESS
+            }
+            None => {
+                let _ = std::fs::remove_dir_all(&dest);
+                eprintln!("\nsnapinfo: ExifTool was downloaded but could not be started.");
+                ExitCode::FAILURE
+            }
+        },
+        Err(e) => {
+            eprintln!("\nsnapinfo: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     env_logger::init();
     let cli = Cli::parse();
+    if cli.install_exiftool {
+        return install_exiftool_cli();
+    }
     if let Some(out) = &cli.export_preview {
         let [input] = cli.files.as_slice() else {
             eprintln!("snapinfo: --export-preview needs exactly one input file");

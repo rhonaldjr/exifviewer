@@ -7,7 +7,7 @@ mod loader;
 
 use eframe::egui;
 
-use crate::metadata::{Backend, Entry, Group, Metadata, exiftool};
+use crate::metadata::{self, Backend, Entry, Group, Metadata, exiftool};
 use crate::preview::Origin;
 use egui::{
     Align, Align2, Color32, Context, FontId, Id, Key, KeyboardShortcut, Modifiers, RichText, Sense,
@@ -194,6 +194,14 @@ enum Modal {
     None,
     Help,
     About,
+    ExifToolSetup,
+}
+
+/// State of the ExifTool setup dialog.
+enum Setup {
+    Intro,
+    Downloading { done: u64, total: Option<u64> },
+    Failed(String),
 }
 
 pub struct SnapInfoApp {
@@ -214,6 +222,10 @@ pub struct SnapInfoApp {
     dialog_open: bool,
     modal: Modal,
     exiftool_available: bool,
+    setup: Setup,
+    download_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Library + version of the active engine, e.g. `kamadak-exif 0.6.1`.
+    engine_name: String,
     scroll_filmstrip: bool,
     /// Debug aid: `SNAPINFO_SCREENSHOT=/path.png` saves a screenshot once
     /// loading has finished, then quits.
@@ -234,6 +246,9 @@ impl SnapInfoApp {
         if let Some(b) = backend {
             settings.backend = b;
         }
+        // ExifTool requested but missing: use the built-in engine and, if the
+        // user asked for ExifTool explicitly, offer to set it up.
+        let offer_setup = backend == Some(Backend::ExifTool) && !exiftool_available;
         if settings.backend == Backend::ExifTool && !exiftool_available {
             settings.backend = Backend::Native;
         }
@@ -256,10 +271,17 @@ impl SnapInfoApp {
             dialog_open: false,
             modal: Modal::None,
             exiftool_available,
+            setup: Setup::Intro,
+            download_cancel: Default::default(),
+            engine_name: String::new(),
             scroll_filmstrip: false,
             screenshot: std::env::var_os("SNAPINFO_SCREENSHOT")
                 .map(|p| (PathBuf::from(p), Instant::now(), false)),
         };
+        app.engine_name = app.settings.backend.engine_name();
+        if offer_setup {
+            app.modal = Modal::ExifToolSetup;
+        }
         if !paths.is_empty() {
             app.open_paths(paths);
         }
@@ -514,6 +536,7 @@ impl SnapInfoApp {
             return;
         }
         self.settings.backend = backend;
+        self.engine_name = backend.engine_name();
         self.loader.cancel_all();
         self.batch_total = self.photos.len();
         for (i, p) in self.photos.iter_mut().enumerate() {
@@ -527,8 +550,8 @@ impl SnapInfoApp {
             self.loader.analyze(p.id, p.path.clone(), backend, current);
         }
         self.info(format!(
-            "Reading metadata again with the {} engine…",
-            backend.label()
+            "Reading metadata again with {}…",
+            backend.engine_name()
         ));
     }
 
@@ -568,6 +591,21 @@ impl SnapInfoApp {
                     }
                 }
                 Event::Status(msg) => self.info(msg),
+                Event::DownloadProgress(done, total) => {
+                    if matches!(self.setup, Setup::Downloading { .. }) {
+                        self.setup = Setup::Downloading { done, total };
+                    }
+                }
+                Event::DownloadDone(result) => match result {
+                    Ok(name) => {
+                        self.exiftool_available = true;
+                        self.modal = Modal::None;
+                        self.setup = Setup::Intro;
+                        self.set_backend(Backend::ExifTool);
+                        self.info(format!("{name} is installed and now in use."));
+                    }
+                    Err(e) => self.setup = Setup::Failed(e),
+                },
                 Event::ScanProgress { dir, found } => {
                     if let Some(s) = &mut self.scanning {
                         s.found = found;
@@ -969,26 +1007,43 @@ impl SnapInfoApp {
     }
 
     fn backend_choices(&mut self, ui: &mut Ui) {
-        let mut b = self.settings.backend;
-        ui.radio_value(&mut b, Backend::Native, "Built-in engine")
-            .on_hover_text("Fast, memory-safe Rust parser for standard EXIF, GPS and TIFF tags.");
-        let et = ui
-            .add_enabled(
-                self.exiftool_available,
-                egui::RadioButton::new(b == Backend::ExifTool, "ExifTool (maker notes)"),
-            )
-            .on_hover_text("Uses the installed ExifTool to decode manufacturer maker notes.")
-            .on_disabled_hover_text(
-                "ExifTool is not installed. Install it to decode maker notes:\n\
-                 • Debian/Ubuntu/Pop!_OS: sudo apt install libimage-exiftool-perl\n\
-                 • Fedora: sudo dnf install perl-Image-ExifTool",
-            );
-        if et.clicked() {
-            b = Backend::ExifTool;
-        }
-        if b != self.settings.backend {
-            self.set_backend(b);
+        let current = self.settings.backend;
+        let native = format!("{} (built-in)", metadata::native_engine_name());
+        if ui
+            .radio(current == Backend::Native, native)
+            .on_hover_text("Fast, memory-safe Rust parser for standard EXIF, GPS and TIFF tags.")
+            .clicked()
+        {
+            self.set_backend(Backend::Native);
             ui.close();
+        }
+        let et_label = if self.exiftool_available {
+            format!("{} (maker notes)", Backend::ExifTool.engine_name())
+        } else {
+            "ExifTool (maker notes) — set up…".to_owned()
+        };
+        let hover = if self.exiftool_available {
+            "Uses ExifTool to also decode manufacturer maker notes (lens IDs, shutter count, focus…)."
+        } else {
+            "ExifTool is not available yet. Click to set it up."
+        };
+        if ui
+            .radio(current == Backend::ExifTool, et_label)
+            .on_hover_text(hover)
+            .clicked()
+        {
+            self.choose_exiftool();
+            ui.close();
+        }
+    }
+
+    /// Switch to ExifTool, or explain how to get it first.
+    fn choose_exiftool(&mut self) {
+        if self.exiftool_available {
+            self.set_backend(Backend::ExifTool);
+        } else {
+            self.setup = Setup::Intro;
+            self.modal = Modal::ExifToolSetup;
         }
     }
 
@@ -1070,7 +1125,7 @@ impl SnapInfoApp {
                         .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
                 }
                 ui.separator();
-                let label = format!("Engine: {}", self.settings.backend.label());
+                let label = format!("Engine: {}", self.engine_name);
                 ui.menu_button(label, |ui| self.backend_choices(ui))
                     .response
                     .on_hover_text("Choose how metadata is read");
@@ -1527,6 +1582,9 @@ impl SnapInfoApp {
         let mut copy_all = false;
         let mut export = false;
 
+        ui.weak(format!("Read with {}", md.engine)).on_hover_text(
+            "The library that produced this metadata. Change it in the Metadata menu.",
+        );
         ui.horizontal(|ui| {
             ui.weak(format!("{} tag(s)", entries.len()));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -1667,7 +1725,7 @@ impl SnapInfoApp {
     fn modals(&mut self, ctx: &Context) {
         let mut close = false;
         match self.modal {
-            Modal::None => {}
+            Modal::None | Modal::ExifToolSetup => {}
             Modal::Help => {
                 let r = egui::Modal::new(Id::unique("help")).show(ctx, |ui| {
                     ui.heading("Keyboard shortcuts");
@@ -1706,13 +1764,13 @@ impl SnapInfoApp {
                     ui.label("A simple, fast and secure photo metadata viewer for Linux.");
                     ui.add_space(6.0);
                     ui.label(format!(
-                        "ExifTool: {}",
-                        if et {
-                            "installed (maker notes available)"
-                        } else {
-                            "not installed (optional)"
-                        }
+                        "Built-in engine: {}",
+                        metadata::native_engine_name()
                     ));
+                    ui.label(match exiftool::find() {
+                        Some(i) if et => format!("ExifTool: {} ({})", i.version, i.kind.label()),
+                        _ => "ExifTool: not set up (optional)".into(),
+                    });
                     ui.label("SnapInfo never modifies your photos and never uses the network.");
                     ui.hyperlink_to("Project page", env!("CARGO_PKG_REPOSITORY"));
                     ui.weak("MIT License © 2026 Akrogoniaios Technologies Corp.");
@@ -1722,9 +1780,120 @@ impl SnapInfoApp {
                 close |= r.should_close();
             }
         }
+        if matches!(self.modal, Modal::ExifToolSetup) {
+            close |= self.setup_modal(ctx);
+        }
         if close {
             self.modal = Modal::None;
         }
+    }
+
+    /// Dialog offering to download ExifTool. Returns true to close it.
+    fn setup_modal(&mut self, ctx: &Context) -> bool {
+        let mut close = false;
+        let mut start = false;
+        let mut cancel = false;
+        let perl = exiftool::system_perl().is_some();
+        let dir = exiftool::download_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| "your data folder".into());
+        let r = egui::Modal::new(Id::unique("exiftool-setup")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading("Use ExifTool for maker notes");
+            ui.add_space(4.0);
+            ui.label(
+                "ExifTool decodes manufacturer-specific details such as lens IDs, shutter \
+                 count and focus points. It is not available on this computer yet.",
+            );
+            ui.add_space(8.0);
+            match &self.setup {
+                Setup::Intro if !perl => {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "⚠ ExifTool needs Perl, which was not found on this system.",
+                    );
+                    ui.label("Install Perl, then try again:");
+                    for cmd in [
+                        "sudo apt install perl        # Debian, Ubuntu, Pop!_OS, Mint",
+                        "sudo dnf install perl        # Fedora, RHEL",
+                        "sudo zypper install perl     # openSUSE",
+                    ] {
+                        ui.label(RichText::new(cmd).monospace());
+                    }
+                    ui.weak(
+                        "Tip: the SnapInfo .deb, .rpm and AppImage packages from the Releases \
+                         page already include ExifTool and Perl.",
+                    );
+                    ui.add_space(8.0);
+                    close = ui.button("Close").clicked();
+                }
+                Setup::Intro => {
+                    ui.label(format!(
+                        "SnapInfo can download ExifTool {} (about 9 MB) from \
+                         github.com/exiftool/exiftool, check it against a built-in SHA-256 \
+                         fingerprint, and install it for your user only in:",
+                        crate::install::VERSION
+                    ));
+                    ui.label(RichText::new(&dir).monospace());
+                    ui.weak("This is the only time SnapInfo connects to the internet.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        start = ui.button("Download and Install").clicked();
+                        close = ui.button("Not Now").clicked();
+                    });
+                }
+                Setup::Downloading { done, total } => {
+                    let (frac, text) = match total {
+                        Some(t) if *t > 0 => (
+                            *done as f32 / *t as f32,
+                            format!("{} of {}", short_size(*done), short_size(*t)),
+                        ),
+                        _ => (0.0, format!("{} downloaded", short_size(*done))),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label("Downloading and verifying ExifTool…");
+                    });
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(text)
+                            .animate(true)
+                            .desired_width(480.0),
+                    );
+                    ui.add_space(8.0);
+                    cancel = ui.button("Cancel").clicked();
+                }
+                Setup::Failed(err) => {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "⚠ ExifTool could not be installed",
+                    );
+                    ui.add(egui::Label::new(err.as_str()).wrap());
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        start = ui.button("Try Again").clicked();
+                        close = ui.button("Close").clicked();
+                    });
+                }
+            }
+        });
+        let downloading = matches!(self.setup, Setup::Downloading { .. });
+        if start {
+            self.download_cancel = Default::default();
+            self.setup = Setup::Downloading {
+                done: 0,
+                total: None,
+            };
+            self.loader.download_exiftool(self.download_cancel.clone());
+        }
+        if cancel || (downloading && r.should_close()) {
+            self.download_cancel
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.setup = Setup::Intro;
+            self.info("ExifTool download cancelled. The built-in engine is still in use.");
+            return true;
+        }
+        close || (!downloading && r.should_close())
     }
 }
 
@@ -1840,6 +2009,7 @@ mod tests {
         Metadata {
             format: FileFormat::Jpeg,
             backend: Backend::Native,
+            engine: "test".into(),
             entries: pairs
                 .iter()
                 .map(|(n, v)| Entry::new(Group::Other, n, n, (*v).into(), "test"))

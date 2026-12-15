@@ -16,7 +16,7 @@ Open one or more photographs (JPEG, PNG, TIFF, WebP, HEIF or camera RAW), see a 
 - **Readable values**: `1/250 s`, `f/2.8`, `ISO 400`, `50 mm`, GPS coordinates as decimal degrees. The raw values are still available.
 - **Multiple files**: open several photos at once (file dialog, drag & drop or command line) and step through them with the arrow keys.
 - **Search, copy, export**: filter tags by name or value, copy values to the clipboard, and export a file's metadata as JSON.
-- **Optional ExifTool backend**: if [ExifTool](https://exiftool.org) is installed, SnapInfo can use it to decode manufacturer *maker notes* (lens IDs, shutter count, focus details…).
+- **Two metadata engines, switchable at any time**: the built-in **kamadak-exif** (default) or **ExifTool** for manufacturer *maker notes* (lens IDs, shutter count, focus details…). The active library and its version are always shown (e.g. `Engine: kamadak-exif 0.6.2` or `ExifTool 13.69`). Release packages include ExifTool and its own Perl runtime. If ExifTool isn't available, SnapInfo offers a one-click, checksum-verified download.
 - **Command line mode**: `snapinfo --print photo.jpg` prints grouped metadata (or `--json`) without opening a window. This is handy in scripts.
 - **Native Linux app**: a single binary, packaged as `.deb`, `.rpm` and AppImage. Works on both Wayland and X11.
 
@@ -32,7 +32,12 @@ Open one or more photographs (JPEG, PNG, TIFF, WebP, HEIF or camera RAW), see a 
 | Standard EXIF / GPS / TIFF tags | ✅ | ✅ |
 | Proprietary maker notes | basic | ✅ exhaustive |
 
-SnapInfo reads standard metadata itself with the pure-Rust [`kamadak-exif`](https://crates.io/crates/kamadak-exif) library. When you need every vendor-specific detail, switch to the ExifTool backend: SnapInfo runs ExifTool safely in the background and shows its results in the same grouped view.
+SnapInfo reads standard metadata itself with the pure-Rust [`kamadak-exif`](https://crates.io/crates/kamadak-exif) library. When you need every vendor-specific detail, switch the engine to ExifTool (toolbar ▸ *Engine*, or the *Metadata* menu): SnapInfo runs ExifTool safely in the background and shows its results in the same grouped view.
+
+ExifTool is found in this order:
+1. the copy bundled with the SnapInfo package (ExifTool + Perl runtime),
+2. a copy SnapInfo downloaded for you (`~/.local/share/snapinfo/exiftool/`, run with your system Perl),
+3. `exiftool` installed on your system.
 
 ## Installation
 
@@ -56,7 +61,7 @@ chmod +x SnapInfo-*-x86_64.AppImage
 
 Every release includes a `SHA256SUMS` file. Check your download with `sha256sum -c SHA256SUMS --ignore-missing`.
 
-**Optional:** install ExifTool for maker-note support: `sudo apt install libimage-exiftool-perl` or `sudo dnf install perl-Image-ExifTool`.
+The packages already include ExifTool. If you built SnapInfo from source, choose *ExifTool* in the app and click **Download and Install**, or run `snapinfo --install-exiftool`.
 
 ## Usage
 
@@ -66,6 +71,7 @@ snapinfo IMG_0001.CR2 *.jpg      # open specific files
 snapinfo --print photo.jpg       # print grouped metadata to the terminal
 snapinfo --json photo.NEF        # print metadata as JSON
 snapinfo --backend exiftool x.ARW  # use ExifTool for full maker notes
+snapinfo --install-exiftool      # download ExifTool (SHA-256 verified) for your user
 ```
 
 | Shortcut | Action |
@@ -80,10 +86,10 @@ snapinfo --backend exiftool x.ARW  # use ExifTool for full maker notes
 Photos can come from anywhere, so SnapInfo treats every file as untrusted input:
 
 - Parsing is done in memory-safe Rust. Container and RAW parsing code checks every offset and length and limits loops and recursion.
-- File size and image decoding are limited, so a malicious file cannot exhaust memory.
+- File size (2 GB) and image decoding are limited, so a malicious file cannot exhaust memory.
 - A file that crashes a parser only fails *that* file; the app keeps running.
-- SnapInfo never connects to the network and has no telemetry.
-- ExifTool (if used) is started without a shell and with its config file disabled, behind a timeout and an output size limit.
+- SnapInfo has no telemetry and never connects to the network, with one exception: when *you* ask it to download ExifTool. That download uses a fixed HTTPS URL, is checked against a SHA-256 fingerprint built into SnapInfo, and is unpacked with path-traversal protection.
+- ExifTool is started without a shell, with its config file disabled and a cleared environment, behind a timeout and an output size limit. Only absolute `PATH` entries are searched.
 - Dependencies are audited in CI with `cargo-deny`.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
