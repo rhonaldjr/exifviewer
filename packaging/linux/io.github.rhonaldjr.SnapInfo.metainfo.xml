@@ -34,6 +34,13 @@
     <binary>snapinfo</binary>
   </provides>
   <releases>
+    <release version="0.3.0" date="2026-12-15">
+      <description>
+        <p>Large RAW files open many times faster: SnapInfo now reads only the parts of a file
+          that hold the metadata and preview, often 2 MB of a 200 MB file. Slideshows show a
+          countdown in the corner and dissolve gently between photos.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-15">
       <description>
         <p>Photo library: every photo you open is remembered, with a thumbnail grid by folder,
