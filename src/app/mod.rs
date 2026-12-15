@@ -3,6 +3,8 @@
 //! Design follows Nielsen's 10 usability heuristics; see
 //! `.claude/skills/snapinfo-ui-design/SKILL.md` for the rules applied here.
 
+mod gridthumbs;
+mod library_view;
 mod loader;
 
 use eframe::egui;
@@ -108,6 +110,10 @@ struct Settings {
     include_subfolders: bool,
     /// Record opened photos and folders in the library (off = private).
     remember_photos: bool,
+    library_active: bool,
+    library_sort: library::Sort,
+    /// Library grid cell size in pixels.
+    library_thumb: f32,
 }
 
 impl Default for Settings {
@@ -120,6 +126,9 @@ impl Default for Settings {
             slideshow_secs: 5,
             include_subfolders: false,
             remember_photos: true,
+            library_active: false,
+            library_sort: library::Sort::DateTaken,
+            library_thumb: 150.0,
         }
     }
 }
@@ -255,6 +264,7 @@ pub struct SnapInfoApp {
     recent_folders: Vec<RecentItem>,
     recent_photos: Vec<RecentItem>,
     clear_dialog: ClearDialog,
+    lib: library_view::LibraryView,
     /// Sends events to ourselves from background threads.
     events_tx: Sender<Event>,
     /// Debug aid: `SNAPINFO_SCREENSHOT=/path.png` saves a screenshot once
@@ -311,6 +321,10 @@ impl SnapInfoApp {
             recent_folders: Vec::new(),
             recent_photos: Vec::new(),
             clear_dialog: ClearDialog::default(),
+            lib: library_view::LibraryView::new(gridthumbs::GridThumbs::new(
+                events_tx.clone(),
+                cc.egui_ctx.clone(),
+            )),
             events_tx,
             screenshot: std::env::var_os("SNAPINFO_SCREENSHOT")
                 .map(|p| (PathBuf::from(p), Instant::now(), false)),
@@ -318,6 +332,9 @@ impl SnapInfoApp {
         app.engine_name = app.settings.backend.engine_name();
         app.start_library(&cc.egui_ctx);
         app.set_remember(app.settings.remember_photos);
+        if paths.is_empty() && app.settings.library_active {
+            app.show_library(true);
+        }
         if offer_setup {
             app.modal = Modal::ExifToolSetup;
         }
@@ -331,6 +348,9 @@ impl SnapInfoApp {
 
     /// Open files and folders: files are added directly, folders scanned.
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        if self.lib.active {
+            self.show_library(false);
+        }
         let (dirs, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
         if let Some(dir) = dirs.first().cloned().or_else(|| {
             files
@@ -388,13 +408,16 @@ impl SnapInfoApp {
                 ctx.request_repaint();
             },
         ));
+        // Bring the library up to date in the background.
+        self.start_refresh(None, true);
     }
 
     /// Turn recording into the photo library on or off.
     fn set_remember(&mut self, on: bool) {
         self.settings.remember_photos = on;
-        self.loader
-            .set_thumb_cache(if on { self.thumbs.clone() } else { None });
+        let cache = if on { self.thumbs.clone() } else { None };
+        self.loader.set_thumb_cache(cache.clone());
+        self.lib.set_cache(cache);
     }
 
     /// Send a recording write, unless the user turned recording off.
@@ -425,6 +448,9 @@ impl SnapInfoApp {
     }
 
     fn handle_library_reply(&mut self, reply: library::Reply) {
+        let Some(reply) = self.library_view_reply(reply) else {
+            return;
+        };
         match reply {
             library::Reply::Recent { folders, photos } => {
                 self.recent_folders = folders;
@@ -437,6 +463,7 @@ impl SnapInfoApp {
             } => self.clear_dialog.stats = Some((stats, thumb_files, thumb_bytes)),
             library::Reply::Done(msg) => self.info(msg),
             library::Reply::Problem(msg) => self.warn(msg),
+            _ => {}
         }
     }
 
@@ -477,6 +504,15 @@ impl SnapInfoApp {
             }
         }
         self.modal = Modal::None;
+    }
+
+    /// Add photos and show the one at `start` (of `files`).
+    fn add_photos_at(&mut self, files: Vec<PathBuf>, start: usize) {
+        let first = self.photos.len();
+        self.add_photos(files);
+        if start > 0 && first + start < self.photos.len() {
+            self.go_to(first + start);
+        }
     }
 
     fn add_photos(&mut self, files: Vec<PathBuf>) {
@@ -761,6 +797,7 @@ impl SnapInfoApp {
                 }
                 Event::Status(msg) => self.info(msg),
                 Event::Library(reply) => self.handle_library_reply(reply),
+                Event::GridThumb { path, image } => self.lib.thumb_ready(ctx, path, image),
                 Event::DownloadProgress(done, total) => {
                     if matches!(self.setup, Setup::Downloading { .. }) {
                         self.setup = Setup::Downloading { done, total };
@@ -833,6 +870,9 @@ impl SnapInfoApp {
                                 recursive: res.recursive,
                             });
                         }
+                        // Notice photos deleted from these folders since last
+                        // time; the viewer is reading the current ones anyway.
+                        self.start_refresh(Some(res.dirs.clone()), false);
                     }
                     self.add_photos(res.files);
                 }
@@ -925,6 +965,18 @@ impl SnapInfoApp {
     fn handle_keys(&mut self, ctx: &Context) {
         let sc = |m, k| KeyboardShortcut::new(m, k);
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let (toggle_lib, refresh) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&sc(Modifiers::COMMAND, Key::L)),
+                i.consume_key(Modifiers::NONE, Key::F5),
+            )
+        });
+        if toggle_lib {
+            self.show_library(!self.lib.active);
+        }
+        if refresh && self.settings.remember_photos && !self.lib_refreshing() {
+            self.start_refresh(None, true);
+        }
         let (open_folder, open, find, close, quit, export, help) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&sc(cmd_shift, Key::O)),
@@ -961,6 +1013,10 @@ impl SnapInfoApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         }
         if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if self.lib.active {
+            self.library_keys(ctx);
             return;
         }
         let (left, right, home, end, space, esc) = ctx.input_mut(|i| {
@@ -1072,6 +1128,19 @@ impl eframe::App for SnapInfoApp {
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui, fullscreen));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        self.relist_if_needed(&ctx);
+        if self.lib.active {
+            egui::Panel::left("library-folders")
+                .resizable(true)
+                .default_size(220.0)
+                .size_range(160.0..=420.0)
+                .show(ui, |ui| self.library_sidebar(ui));
+            egui::CentralPanel::default().show(ui, |ui| self.library_grid(ui));
+            self.drop_overlay(&ctx);
+            self.modals(&ctx);
+            self.debug_screenshot(&ctx);
+            return;
+        }
         if self.photos.len() > 1 && self.settings.show_filmstrip {
             egui::Panel::bottom("filmstrip")
                 .resizable(false)
@@ -1172,6 +1241,29 @@ impl SnapInfoApp {
                 }
             });
             ui.menu_button("View", |ui| {
+                let lib = self.lib.active;
+                if ui
+                    .add(egui::Button::selectable(!lib, "Viewer").shortcut_text("Ctrl+L"))
+                    .clicked()
+                {
+                    self.show_library(false);
+                }
+                if ui
+                    .add(egui::Button::selectable(lib, "Library").shortcut_text("Ctrl+L"))
+                    .clicked()
+                {
+                    self.show_library(true);
+                }
+                if ui
+                    .add_enabled(
+                        self.settings.remember_photos && !self.lib_refreshing(),
+                        egui::Button::new("Refresh Library").shortcut_text("F5"),
+                    )
+                    .clicked()
+                {
+                    self.start_refresh(None, true);
+                }
+                ui.separator();
                 let many = self.photos.len() > 1;
                 let play = if self.playing {
                     "Pause Slideshow"
@@ -1258,6 +1350,24 @@ impl SnapInfoApp {
 
     fn toolbar(&mut self, ui: &mut Ui, fullscreen: bool) {
         ui.horizontal(|ui| {
+            let lib = self.lib.active;
+            if ui
+                .selectable_label(!lib, "Viewer")
+                .on_hover_text("The open photos, one at a time (Ctrl+L)")
+                .clicked()
+                && lib
+            {
+                self.show_library(false);
+            }
+            if ui
+                .selectable_label(lib, "Library")
+                .on_hover_text("Every photo SnapInfo remembers (Ctrl+L)")
+                .clicked()
+                && !lib
+            {
+                self.show_library(true);
+            }
+            ui.separator();
             if ui
                 .button("🖼 Open…")
                 .on_hover_text("Open photos (Ctrl+O)")
@@ -1272,52 +1382,61 @@ impl SnapInfoApp {
             {
                 self.open_dialog(true);
             }
-            ui.checkbox(&mut self.settings.include_subfolders, "Include subfolders")
-                .on_hover_text("When opening a folder, also open photos in its subfolders");
-            ui.separator();
-            let many = self.photos.len() > 1;
-            if ui
-                .add_enabled(many, egui::Button::new("⏴"))
-                .on_hover_text("Previous photo (←)")
-                .clicked()
-            {
-                self.step(-1);
-            }
-            let play = if self.playing {
-                "⏸ Pause"
+            if self.lib.active {
+                self.library_toolbar(ui);
             } else {
-                "▶ Play"
-            };
-            if ui
-                .add_enabled(many, egui::Button::new(play))
-                .on_hover_text("Play or pause the slideshow (Space)")
-                .clicked()
-            {
-                self.toggle_play();
-            }
-            if ui
-                .add_enabled(many, egui::Button::new("⏵"))
-                .on_hover_text("Next photo (→)")
-                .clicked()
-            {
-                self.step(1);
-            }
-            egui::ComboBox::from_id_salt("interval")
-                .width(60.0)
-                .selected_text(format!("{} s", self.settings.slideshow_secs))
-                .show_ui(ui, |ui| {
-                    for s in [2, 3, 5, 10, 20, 30] {
-                        ui.selectable_value(&mut self.settings.slideshow_secs, s, format!("{s} s"));
-                    }
-                })
-                .response
-                .on_hover_text("Time each slide is shown");
-            if !self.photos.is_empty() {
+                ui.checkbox(&mut self.settings.include_subfolders, "Include subfolders")
+                    .on_hover_text("When opening a folder, also open photos in its subfolders");
                 ui.separator();
-                ui.label(
-                    RichText::new(format!("{} / {}", self.current + 1, self.photos.len())).strong(),
-                )
-                .on_hover_text("Position in the slideshow");
+                let many = self.photos.len() > 1;
+                if ui
+                    .add_enabled(many, egui::Button::new("⏴"))
+                    .on_hover_text("Previous photo (←)")
+                    .clicked()
+                {
+                    self.step(-1);
+                }
+                let play = if self.playing {
+                    "⏸ Pause"
+                } else {
+                    "▶ Play"
+                };
+                if ui
+                    .add_enabled(many, egui::Button::new(play))
+                    .on_hover_text("Play or pause the slideshow (Space)")
+                    .clicked()
+                {
+                    self.toggle_play();
+                }
+                if ui
+                    .add_enabled(many, egui::Button::new("⏵"))
+                    .on_hover_text("Next photo (→)")
+                    .clicked()
+                {
+                    self.step(1);
+                }
+                egui::ComboBox::from_id_salt("interval")
+                    .width(60.0)
+                    .selected_text(format!("{} s", self.settings.slideshow_secs))
+                    .show_ui(ui, |ui| {
+                        for s in [2, 3, 5, 10, 20, 30] {
+                            ui.selectable_value(
+                                &mut self.settings.slideshow_secs,
+                                s,
+                                format!("{s} s"),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text("Time each slide is shown");
+                if !self.photos.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("{} / {}", self.current + 1, self.photos.len()))
+                            .strong(),
+                    )
+                    .on_hover_text("Position in the slideshow");
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let fs = if fullscreen {
@@ -1343,6 +1462,9 @@ impl SnapInfoApp {
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
+        if self.lib.active && self.library_status(ui) {
+            return;
+        }
         ui.horizontal(|ui| {
             if let Some(s) = &self.scanning {
                 ui.add(egui::Spinner::new());
@@ -1970,7 +2092,8 @@ impl SnapInfoApp {
             && !self
                 .photos
                 .iter()
-                .any(|p| p.stage.pending() || matches!(p.preview, Slot::Loading));
+                .any(|p| p.stage.pending() || matches!(p.preview, Slot::Loading))
+            && !self.lib.busy();
         if !*requested && (settled || started.elapsed() > Duration::from_secs(30)) {
             *requested = true;
             let path = path.clone();
@@ -2026,6 +2149,9 @@ impl SnapInfoApp {
                             ("Space", "Play / pause slideshow"),
                             ("F11", "Fullscreen"),
                             ("Esc", "Leave fullscreen, stop slideshow or cancel loading"),
+                            ("Ctrl+L", "Switch between viewer and library"),
+                            ("F5", "Refresh the library"),
+                            ("Enter / Delete", "Library: open / remove selected photos"),
                             ("Ctrl+F", "Filter tags"),
                             ("Ctrl+E", "Export metadata as JSON"),
                             ("Ctrl+W", "Close photo"),

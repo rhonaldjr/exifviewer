@@ -109,6 +109,20 @@ impl FileFormat {
     }
 }
 
+/// File extensions SnapInfo opens (lower case).
+pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "png", "tif", "tiff", "webp", "gif", "bmp", "heic", "heif", "avif",
+    "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "rw2", "raw", "rwl",
+    "pef", "srw", "3fr", "erf", "kdc", "dcr", "mos", "mef", "iiq", "x3f",
+];
+
+/// Whether a path has a supported photo extension.
+pub fn is_supported(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SUPPORTED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -36,17 +36,7 @@ pub const MAX_FOLDER_FILES: usize = 5000;
 pub const MAX_SCAN_DEPTH: usize = 16;
 
 /// File extensions offered in dialogs and picked up from folders.
-pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "png", "tif", "tiff", "webp", "gif", "bmp", "heic", "heif", "avif",
-    "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "rw2", "raw", "rwl",
-    "pef", "srw", "3fr", "erf", "kdc", "dcr", "mos", "mef", "iiq", "x3f",
-];
-
-pub fn is_supported(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| SUPPORTED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
-}
+pub use crate::format::{SUPPORTED_EXTENSIONS, is_supported};
 
 /// A decoded preview ready to upload as a texture.
 pub struct PreviewImage {
@@ -94,6 +84,11 @@ pub enum Event {
     Picked(Vec<PathBuf>),
     /// A message for the status bar.
     Status(String),
+    /// A library grid thumbnail (`None`: no preview could be made).
+    GridThumb {
+        path: PathBuf,
+        image: Option<ColorImage>,
+    },
     /// News from the photo library thread.
     Library(library::Reply),
     /// ExifTool download progress (bytes, total if known).

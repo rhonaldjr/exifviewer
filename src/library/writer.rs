@@ -6,11 +6,13 @@
 
 #[cfg(test)]
 use super::PhotoRecord;
+use super::refresh::Summary;
 use super::thumbs::ThumbCache;
-use super::{Library, Opened, RecentItem, RecentKind, Stamp, Stats};
+use super::{FolderInfo, GridItem, Library, Opened, RecentItem, RecentKind, Sort, Stamp, Stats};
 use crate::metadata::{self, Metadata};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// Recent entries of each kind sent to the UI.
@@ -40,9 +42,28 @@ pub enum Op {
     RemovePhotos(Vec<PathBuf>),
     /// Remove a folder and its photos from the library.
     RemoveFolder(PathBuf),
+    /// Remove photos marked missing, in one folder (path, recursive) or
+    /// everywhere.
+    RemoveMissing(Option<(PathBuf, bool)>),
     Clear(Clear),
     /// Send the current [`Reply::Stats`].
     Stats,
+    /// Send [`Reply::Folders`].
+    ListFolders,
+    /// Check library folders on a separate thread (see
+    /// [`super::refresh`]), after the writes sent before it.
+    Refresh {
+        only: Option<Vec<PathBuf>>,
+        index_new: bool,
+        cancel: Arc<AtomicBool>,
+    },
+    /// Send [`Reply::Photos`] for a folder (path, recursive) or everything.
+    ListPhotos {
+        folder: Option<(PathBuf, bool)>,
+        sort: Sort,
+        /// Echoed back, so stale answers can be ignored.
+        token: u64,
+    },
 }
 
 impl Op {
@@ -78,6 +99,25 @@ pub enum Reply {
         thumb_files: u64,
         thumb_bytes: u64,
     },
+    Folders {
+        folders: Vec<FolderInfo>,
+        total: u64,
+    },
+    Photos {
+        token: u64,
+        items: Vec<GridItem>,
+    },
+    /// Photos were added, changed or removed: lists may be out of date.
+    Changed,
+    /// Library refresh progress: folders done, total, current folder and
+    /// photos indexed so far.
+    RefreshProgress {
+        done: usize,
+        total: usize,
+        current: PathBuf,
+        indexed: u64,
+    },
+    RefreshDone(Summary),
     /// A finished command, for the status bar.
     Done(String),
     /// Something went wrong, for a warning in the status bar.
@@ -90,28 +130,28 @@ pub struct Writer {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-type ReplyFn = Box<dyn Fn(Reply) + Send>;
+type ReplyFn = Arc<dyn Fn(Reply) + Send + Sync>;
 
 impl Writer {
     #[cfg(test)]
     pub fn spawn(library: Library) -> Writer {
-        Self::spawn_with(move || Ok(Opened::plain(library)), None, Box::new(|_| {}))
+        Self::spawn_with(move || Ok(Opened::plain(library)), None, Arc::new(|_| {}))
     }
 
     #[cfg(test)]
     pub fn spawn_replying(
         library: Library,
         thumbs: Option<Arc<ThumbCache>>,
-        reply: impl Fn(Reply) + Send + 'static,
+        reply: impl Fn(Reply) + Send + Sync + 'static,
     ) -> Writer {
-        Self::spawn_with(move || Ok(Opened::plain(library)), thumbs, Box::new(reply))
+        Self::spawn_with(move || Ok(Opened::plain(library)), thumbs, Arc::new(reply))
     }
 
     /// Open the default library on the library thread (its integrity check
     /// can take a moment). Problems and results arrive through `reply`.
     pub fn open_default(
         thumbs: Option<Arc<ThumbCache>>,
-        reply: impl Fn(Reply) + Send + 'static,
+        reply: impl Fn(Reply) + Send + Sync + 'static,
     ) -> Writer {
         Self::spawn_with(
             || {
@@ -120,7 +160,7 @@ impl Writer {
                 Library::open(&path)
             },
             thumbs,
-            Box::new(reply),
+            Arc::new(reply),
         )
     }
 
@@ -193,9 +233,27 @@ impl Worker {
 
     fn handle(&mut self, ops: &[Op]) {
         let mut recent_changed = false;
+        let changed = ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::Index { .. }
+                    | Op::Folder { .. }
+                    | Op::RemovePhotos(_)
+                    | Op::RemoveFolder(_)
+                    | Op::RemoveMissing(_)
+                    | Op::Clear(_)
+            )
+        });
         let mut writes: Vec<&Op> = Vec::new();
         for op in ops {
-            recent_changed |= !matches!(op, Op::Index { .. } | Op::Stats);
+            recent_changed |= !matches!(
+                op,
+                Op::Index { .. }
+                    | Op::Stats
+                    | Op::ListFolders
+                    | Op::ListPhotos { .. }
+                    | Op::Refresh { .. }
+            );
             if op.is_write() {
                 writes.push(op);
                 continue;
@@ -207,6 +265,9 @@ impl Worker {
         self.flush(&mut writes);
         if recent_changed {
             self.send_recent();
+        }
+        if changed {
+            (self.reply)(Reply::Changed);
         }
     }
 
@@ -240,7 +301,52 @@ impl Worker {
                     plural(removed.len() as u64)
                 )
             }),
+            Op::RemoveMissing(folder) => self
+                .library
+                .remove_missing(folder.as_ref().map(|(p, r)| (p.as_path(), *r)))
+                .map(|removed| {
+                    self.drop_thumbs(&removed);
+                    format!(
+                        "Removed {} missing photo{} from the library.",
+                        removed.len(),
+                        plural(removed.len() as u64)
+                    )
+                }),
+            Op::ListFolders => self.library.folders().and_then(|folders| {
+                let total = self.library.total_photos()?;
+                (self.reply)(Reply::Folders { folders, total });
+                Ok(String::new())
+            }),
+            Op::ListPhotos {
+                folder,
+                sort,
+                token,
+            } => self
+                .library
+                .photos(folder.as_ref().map(|(p, r)| (p.as_path(), *r)), *sort)
+                .map(|items| {
+                    (self.reply)(Reply::Photos {
+                        token: *token,
+                        items,
+                    });
+                    String::new()
+                }),
             Op::Clear(what) => self.clear(*what),
+            Op::Refresh {
+                only,
+                index_new,
+                cancel,
+            } => {
+                let reply = self.reply.clone();
+                super::refresh::spawn(
+                    only.clone(),
+                    *index_new,
+                    self.thumbs.clone(),
+                    cancel.clone(),
+                    move |r| reply(r),
+                );
+                Ok(String::new())
+            }
             Op::Stats => self.library.stats().map(|stats| {
                 let usage = self.thumbs.as_ref().map(|t| t.usage()).unwrap_or_default();
                 (self.reply)(Reply::Stats {

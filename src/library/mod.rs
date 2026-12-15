@@ -7,10 +7,13 @@
 //! Writes happen on a background thread ([`Writer`]) so the UI never waits
 //! on disk I/O.
 
+mod query;
 mod record;
+pub mod refresh;
 pub mod thumbs;
 mod writer;
 
+pub use query::{FolderInfo, GridItem, Sort};
 pub use record::{PhotoRecord, file_stamp};
 pub use writer::{Clear, Op, Reply, Writer};
 
@@ -259,7 +262,6 @@ impl Library {
     }
 
     /// Insert or update a photo and its search tags.
-    #[cfg(test)]
     pub fn record(&mut self, rec: &PhotoRecord) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;
         record_in(&tx, rec)?;
@@ -724,12 +726,158 @@ mod tests {
             "{done:?}"
         );
         assert_eq!(done[1], "Cleared 0 photos and 0 folders, 0 recent items.");
-        match replies.last() {
+        assert_eq!(replies.last(), Some(&Reply::Changed));
+        match replies
+            .iter()
+            .rev()
+            .find(|r| matches!(r, Reply::Recent { .. }))
+        {
             Some(Reply::Recent { folders, photos }) => {
                 assert!(folders.is_empty() && photos.is_empty());
             }
             other => panic!("expected a final recent list, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn grid_and_folder_queries() {
+        let mut lib = Library::in_memory();
+        let mut a = rec_at("/lib/2024/b.jpg");
+        a.date_taken = Some("2024-05-01 10:00:00".into());
+        let mut b = rec_at("/lib/2024/sub/a.jpg");
+        b.date_taken = Some("2024-06-01 10:00:00".into());
+        let mut c = rec_at("/lib/2024/c.jpg");
+        c.date_taken = None;
+        for r in [&a, &b, &c] {
+            lib.record(r).unwrap();
+        }
+        lib.add_folder(Path::new("/lib/2024"), false).unwrap();
+        let names = |items: Vec<GridItem>| -> Vec<String> {
+            items
+                .iter()
+                .map(|i| i.path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(lib.photos(None, Sort::DateTaken).unwrap()),
+            ["a.jpg", "b.jpg", "c.jpg"],
+            "newest first, undated last"
+        );
+        assert_eq!(
+            names(lib.photos(None, Sort::Name).unwrap()),
+            ["a.jpg", "b.jpg", "c.jpg"]
+        );
+        let top = lib
+            .photos(Some((Path::new("/lib/2024"), false)), Sort::Name)
+            .unwrap();
+        assert_eq!(names(top), ["b.jpg", "c.jpg"]);
+        let all = lib
+            .photos(Some((Path::new("/lib/2024"), true)), Sort::Name)
+            .unwrap();
+        assert_eq!(all.len(), 3);
+        let folders = lib.folders().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].photos, 2);
+        assert!(folders[0].missing, "/lib/2024 does not exist here");
+    }
+
+    fn write_jpeg(path: &Path, model: &str) {
+        use crate::metadata::native::tests::f;
+        use exif::{Tag, Value};
+        // A real 32x24 image with the EXIF segment spliced in after SOI.
+        let exif = jpeg_with_exif(&tiff_blob(&[f(
+            Tag::Model,
+            Value::Ascii(vec![model.as_bytes().to_vec()]),
+        )]));
+        let mut image = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut image)
+            .encode_image(&image::RgbImage::new(32, 24))
+            .unwrap();
+        let mut jpeg = image[..2].to_vec();
+        jpeg.extend_from_slice(&exif[2..exif.len() - 2]);
+        jpeg.extend_from_slice(&image[2..]);
+        std::fs::write(path, jpeg).unwrap();
+    }
+
+    #[test]
+    fn refresh_finds_new_changed_and_missing_photos() {
+        use refresh::{Options, Summary, refresh};
+        use std::sync::atomic::AtomicBool;
+        let dir = scratch("refresh");
+        let photos = dir.join("photos");
+        std::fs::create_dir_all(photos.join("sub")).unwrap();
+        std::fs::create_dir_all(photos.join(".hidden")).unwrap();
+        for n in ["a.jpg", "b.JPG", "sub/c.jpg", ".hidden/x.jpg"] {
+            write_jpeg(&photos.join(n), "Cam");
+        }
+        std::fs::write(photos.join("notes.txt"), "x").unwrap();
+        let mut lib = Library::open(&dir.join("library.db")).unwrap().library;
+        lib.add_folder(&photos, true).unwrap();
+        let cancel = AtomicBool::new(false);
+        let thumbs = thumbs::ThumbCache::at(dir.join("thumbs"));
+        let opts = Options {
+            only: None,
+            index_new: true,
+            thumbs: Some(&thumbs),
+            cancel: &cancel,
+        };
+        let run = |lib: &mut Library| refresh(lib, &opts, &|_, _, _, _| {}).unwrap();
+
+        let s = run(&mut lib);
+        assert_eq!(
+            (s.new, s.updated, s.missing),
+            (3, 0, 0),
+            "hidden and txt skipped"
+        );
+        assert_eq!(lib.stats().unwrap().photos, 3);
+        assert_eq!(thumbs.usage().files, 3, "thumbnails cached while indexing");
+        assert_eq!(
+            run(&mut lib),
+            Summary {
+                folders: 1,
+                ..Default::default()
+            }
+        );
+
+        // Changed content and date: re-indexed.
+        write_jpeg(&photos.join("a.jpg"), "Other camera model");
+        let t = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(photos.join("a.jpg"))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        assert_eq!(run(&mut lib).updated, 1);
+
+        // Deleted: marked missing, not removed. Back again: not missing.
+        let c = photos.join("sub/c.jpg");
+        let saved = std::fs::read(&c).unwrap();
+        std::fs::remove_file(&c).unwrap();
+        assert_eq!(run(&mut lib).missing, 1);
+        assert_eq!(lib.stats().unwrap().photos, 3);
+        std::fs::write(&c, &saved).unwrap();
+        let s = run(&mut lib);
+        assert_eq!(s.missing, 0);
+        assert!(
+            lib.photos(None, Sort::Name)
+                .unwrap()
+                .iter()
+                .all(|i| !i.missing)
+                || s.updated == 1
+        );
+
+        // Whole folder gone (e.g. drive unplugged): everything missing.
+        let moved = dir.join("moved");
+        std::fs::rename(&photos, &moved).unwrap();
+        assert_eq!(run(&mut lib).missing, 3);
+        assert!(lib.folders().unwrap()[0].missing);
+        let removed = lib.remove_missing(None).unwrap();
+        assert_eq!(removed.len(), 3);
+
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(run(&mut lib).cancelled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
