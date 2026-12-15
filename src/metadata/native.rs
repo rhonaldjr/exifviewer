@@ -22,6 +22,11 @@ pub struct NativeOutput {
     pub warnings: Vec<String>,
 }
 
+/// Explanation shown for macOS `._` files.
+pub const APPLE_DOUBLE: &str = "This is a macOS metadata file (a \"._\" AppleDouble file \
+     created when copying from a Mac), not a photo. The real photo has the same name \
+     without the \"._\" prefix.";
+
 /// Binary values longer than this are summarised instead of dumped as hex.
 const MAX_BINARY_DISPLAY: usize = 64;
 /// How far into a CR3 file to look for the metadata boxes.
@@ -33,6 +38,7 @@ pub fn read(data: &[u8], format: FileFormat) -> Result<NativeOutput, String> {
     let mut gps = Vec::new();
     match format {
         FileFormat::Unknown => return Err("Unrecognised file format".into()),
+        FileFormat::AppleDouble => return Err(APPLE_DOUBLE.into()),
         FileFormat::Raf => {
             let jpeg = raf_embedded_jpeg(data).ok_or("RAF: embedded JPEG not found")?;
             if let Some(exif) = parse(Source::Container(jpeg), &mut out.warnings)? {

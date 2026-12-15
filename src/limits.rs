@@ -4,8 +4,9 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-/// Largest file SnapInfo will load (camera RAW files are typically 20–150 MiB).
-pub const MAX_FILE_SIZE: u64 = 512 * 1024 * 1024;
+/// Largest file SnapInfo will load. Camera RAW files are typically
+/// 20–250 MB, but stitched panoramas (TIFF/DNG) can exceed 600 MB.
+pub const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Longest value string kept for display; longer binary blobs are summarised.
 pub const MAX_VALUE_CHARS: usize = 512;

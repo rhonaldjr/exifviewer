@@ -41,6 +41,8 @@ pub enum Origin {
     Decoded,
     /// An embedded JPEG preview (RAW files).
     Embedded,
+    /// A small uncompressed thumbnail: the only image data available.
+    LowResThumbnail,
 }
 
 /// Result of preview generation.
@@ -89,9 +91,21 @@ pub fn generate(data: &[u8], format: FileFormat, max_dim: u32) -> Outcome {
         }
     }
 
+    // Last resort: an uncompressed RGB thumbnail (e.g. Lightroom panorama
+    // DNGs carry only a 160×120 one besides the linear raw data).
+    if matches!(
+        format,
+        FileFormat::Tiff | FileFormat::TiffRaw | FileFormat::Orf | FileFormat::Rw2
+    ) && let Some(img) = rgb_thumbnail(data)
+    {
+        let hint = orientation_hint(data, format).unwrap_or(Orientation::NoTransforms);
+        return finish(img, hint, max_dim, Origin::LowResThumbnail);
+    }
+
     Outcome::Unavailable(match (format, last_error) {
         (FileFormat::Heif, _) => "HEIF/HEIC images cannot be previewed yet.".into(),
         (FileFormat::Unknown, _) => "This file type is not recognised as an image.".into(),
+        (FileFormat::AppleDouble, _) => native::APPLE_DOUBLE.into(),
         (f, None) if f.is_raw() => "This RAW file does not contain an embedded preview.".into(),
         (_, None) => "No image data was found in this file.".into(),
         (_, Some(e)) => format!("The image data could not be decoded ({e})."),
@@ -151,6 +165,13 @@ fn jpeg_exif_tiff(data: &[u8]) -> Option<usize> {
         pos = pos.checked_add(2 + len)?;
     }
     None
+}
+
+fn rgb_thumbnail(data: &[u8]) -> Option<DynamicImage> {
+    tiff::embedded_rgb(data).into_iter().find_map(|r| {
+        let px = r.pixels(data)?;
+        image::RgbImage::from_raw(r.width, r.height, px).map(DynamicImage::ImageRgb8)
+    })
 }
 
 fn limits() -> Limits {

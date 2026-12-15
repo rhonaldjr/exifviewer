@@ -22,6 +22,8 @@ pub enum FileFormat {
     Raf,
     /// Canon CR3 (ISO base media file format).
     Cr3,
+    /// macOS AppleDouble `._name` resource-fork file (not a photo).
+    AppleDouble,
     Unknown,
 }
 
@@ -36,7 +38,9 @@ impl FileFormat {
     pub fn detect(data: &[u8], extension: Option<&str>) -> Self {
         let ext = extension.map(str::to_ascii_lowercase);
         let starts = |m: &[u8]| data.starts_with(m);
-        if starts(b"\xFF\xD8\xFF") {
+        if starts(b"\x00\x05\x16\x07") || starts(b"\x00\x05\x16\x00") {
+            FileFormat::AppleDouble
+        } else if starts(b"\xFF\xD8\xFF") {
             FileFormat::Jpeg
         } else if starts(b"\x89PNG\r\n\x1a\n") {
             FileFormat::Png
@@ -99,6 +103,7 @@ impl FileFormat {
             FileFormat::Rw2 => "Panasonic RAW (RW2)",
             FileFormat::Raf => "Fujifilm RAW (RAF)",
             FileFormat::Cr3 => "Canon RAW (CR3)",
+            FileFormat::AppleDouble => "macOS metadata file (AppleDouble)",
             FileFormat::Unknown => "Unknown",
         }
     }
@@ -139,6 +144,10 @@ mod tests {
             FileFormat::Cr3
         );
         assert_eq!(FileFormat::detect(b"IIU\0", None), FileFormat::Rw2);
+        assert_eq!(
+            FileFormat::detect(b"\x00\x05\x16\x07\x00\x02\x00\x00Mac ", Some("RAF")),
+            FileFormat::AppleDouble
+        );
         assert_eq!(FileFormat::detect(b"", None), FileFormat::Unknown);
         assert_eq!(FileFormat::detect(b"BM", Some("txt")), FileFormat::Unknown);
     }

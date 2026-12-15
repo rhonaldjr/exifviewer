@@ -1122,6 +1122,7 @@ impl SnapInfoApp {
                     let kind = match origin {
                         Origin::Decoded => "image",
                         Origin::Embedded => "embedded preview",
+                        Origin::LowResThumbnail => "low-resolution embedded thumbnail",
                     };
                     line.push_str(&format!(
                         "  ·  showing {kind} {}×{}",
