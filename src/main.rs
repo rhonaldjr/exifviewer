@@ -1,7 +1,14 @@
 //! SnapInfo: a simple, fast and secure EXIF viewer for Linux.
 
+mod format;
+mod limits;
+mod metadata;
+
 use clap::Parser;
-use std::path::PathBuf;
+use metadata::{Backend, Group, Metadata};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 /// Command line interface.
 #[derive(Debug, Parser)]
@@ -9,11 +16,92 @@ use std::path::PathBuf;
 struct Cli {
     /// Photographs to open (JPEG, PNG, TIFF, WebP, HEIF or camera RAW).
     files: Vec<PathBuf>,
+
+    /// Print grouped metadata to the terminal instead of opening a window.
+    #[arg(long, conflicts_with = "json")]
+    print: bool,
+
+    /// Print metadata as JSON instead of opening a window.
+    #[arg(long)]
+    json: bool,
+
+    /// Metadata engine to use.
+    #[arg(long, value_enum, default_value_t = Backend::Native)]
+    backend: Backend,
 }
 
-fn main() -> anyhow::Result<()> {
+/// Load a file and read its metadata.
+pub fn load_metadata(path: &Path, _backend: Backend) -> Result<Metadata, String> {
+    let data = limits::read_file_limited(path, limits::MAX_FILE_SIZE).map_err(|e| e.to_string())?;
+    Ok(metadata::read_native(path, &data))
+}
+
+fn print_text(path: &Path, md: &Metadata, out: &mut impl Write) -> std::io::Result<()> {
+    writeln!(out, "== {} ==", path.display())?;
+    for group in Group::ALL {
+        let entries: Vec<_> = md.group(group).collect();
+        if entries.is_empty() {
+            continue;
+        }
+        writeln!(out, "[{}]", group.label())?;
+        let width = entries
+            .iter()
+            .map(|e| e.label.chars().count())
+            .max()
+            .unwrap_or(0);
+        for e in entries {
+            writeln!(out, "  {:width$} : {}", e.label, e.value)?;
+        }
+    }
+    for w in &md.warnings {
+        writeln!(out, "  ! {w}")?;
+    }
+    writeln!(out)
+}
+
+fn run_cli(cli: &Cli) -> ExitCode {
+    let mut failed = false;
+    let mut json = Vec::new();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for path in &cli.files {
+        match load_metadata(path, cli.backend) {
+            Ok(md) if cli.json => json.push(serde_json::json!({
+                "file": path.display().to_string(),
+                "metadata": md,
+            })),
+            Ok(md) => {
+                if print_text(path, &md, &mut out).is_err() {
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(e) => {
+                eprintln!("snapinfo: {e}");
+                failed = true;
+            }
+        }
+    }
+    if cli.json {
+        let _ = serde_json::to_writer_pretty(&mut out, &json);
+        let _ = writeln!(out);
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn main() -> ExitCode {
     env_logger::init();
     let cli = Cli::parse();
-    log::info!("starting with {} file(s)", cli.files.len());
-    Ok(())
+    if cli.print || cli.json {
+        if cli.files.is_empty() {
+            eprintln!("snapinfo: --print/--json need at least one file");
+            return ExitCode::FAILURE;
+        }
+        return run_cli(&cli);
+    }
+    log::info!("GUI not yet implemented; use --print");
+    ExitCode::SUCCESS
 }

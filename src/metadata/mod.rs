@@ -1,0 +1,200 @@
+//! Metadata model shared by all backends, and grouping of tags for display.
+
+pub mod groups;
+pub mod native;
+
+use crate::format::FileFormat;
+use serde::Serialize;
+use std::path::Path;
+
+pub use groups::Group;
+
+/// Which engine produced the metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// Built-in pure-Rust parser.
+    #[default]
+    Native,
+    /// External ExifTool program (if installed).
+    #[value(name = "exiftool")]
+    ExifTool,
+}
+
+impl Backend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Backend::Native => "Built-in",
+            Backend::ExifTool => "ExifTool",
+        }
+    }
+}
+
+/// One metadata tag, ready for display.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Entry {
+    pub group: Group,
+    /// Machine name of the tag, e.g. `ExposureTime`.
+    pub name: String,
+    /// Human friendly label, e.g. `Exposure time`.
+    pub label: String,
+    /// Human friendly value, e.g. `1/250 s`.
+    pub value: String,
+    /// Raw value when it differs from the friendly one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<String>,
+    /// Where the tag was found, e.g. `IFD0`, `ExifIFD`, `GPS`.
+    pub source: String,
+}
+
+impl Entry {
+    pub fn new(group: Group, name: &str, label: &str, value: String, source: &str) -> Self {
+        Entry {
+            group,
+            name: name.to_owned(),
+            label: label.to_owned(),
+            value,
+            raw: None,
+            source: source.to_owned(),
+        }
+    }
+}
+
+/// All metadata read from one file.
+#[derive(Debug, Clone, Serialize)]
+pub struct Metadata {
+    pub format: FileFormat,
+    pub backend: Backend,
+    pub entries: Vec<Entry>,
+    /// Non-fatal problems (e.g. a damaged IFD that was skipped).
+    pub warnings: Vec<String>,
+}
+
+impl Metadata {
+    /// Entries of one group, in display order.
+    pub fn group(&self, group: Group) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(move |e| e.group == group)
+    }
+
+    /// Number of entries in a group.
+    pub fn count(&self, group: Group) -> usize {
+        self.group(group).count()
+    }
+
+    /// Look up a value by tag name.
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| e.value.as_str())
+    }
+
+    /// Sort entries by group, then by importance within the group.
+    pub fn sort(&mut self) {
+        self.entries
+            .sort_by_key(|e| (e.group, groups::priority(e.group, &e.name)));
+    }
+}
+
+/// Basic facts about the file itself (always available, even without EXIF).
+pub fn file_entries(path: &Path, data: &[u8], format: FileFormat) -> Vec<Entry> {
+    let mut v = Vec::new();
+    if let Some(name) = path.file_name() {
+        v.push(Entry::new(
+            Group::File,
+            "FileName",
+            "File name",
+            name.to_string_lossy().into_owned(),
+            "File",
+        ));
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        v.push(Entry::new(
+            Group::File,
+            "Directory",
+            "Directory",
+            dir.display().to_string(),
+            "File",
+        ));
+    }
+    v.push(Entry::new(
+        Group::File,
+        "FileSize",
+        "File size",
+        human_size(data.len() as u64),
+        "File",
+    ));
+    v.push(Entry::new(
+        Group::File,
+        "FileType",
+        "File type",
+        format.name().to_owned(),
+        "File",
+    ));
+    v
+}
+
+/// Format a byte count as `12.3 MB (12,345,678 bytes)`.
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1000 {
+        return format!("{bytes} bytes");
+    }
+    let mut v = bytes as f64;
+    let mut unit = "";
+    for u in UNITS {
+        v /= 1000.0;
+        unit = u;
+        if v < 1000.0 {
+            break;
+        }
+    }
+    format!("{v:.1} {unit} ({} bytes)", thousands(bytes))
+}
+
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Read metadata from an in-memory file with the native backend.
+pub fn read_native(path: &Path, data: &[u8]) -> Metadata {
+    let ext = path.extension().and_then(|e| e.to_str());
+    let format = FileFormat::detect(data, ext);
+    let mut entries = file_entries(path, data, format);
+    let mut warnings = Vec::new();
+    match native::read(data, format) {
+        Ok(out) => {
+            entries.extend(out.entries);
+            warnings.extend(out.warnings);
+        }
+        Err(e) => warnings.push(e),
+    }
+    let mut md = Metadata {
+        format,
+        backend: Backend::Native,
+        entries,
+        warnings,
+    };
+    md.sort();
+    md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_size(999), "999 bytes");
+        assert_eq!(human_size(1_500), "1.5 KB (1,500 bytes)");
+        assert_eq!(human_size(25_123_456), "25.1 MB (25,123,456 bytes)");
+    }
+}
