@@ -7,6 +7,7 @@ mod gridthumbs;
 mod library_filters;
 mod library_view;
 mod loader;
+mod slideshow;
 
 use eframe::egui;
 
@@ -108,6 +109,8 @@ struct Settings {
     tab: Tab,
     show_filmstrip: bool,
     slideshow_secs: u32,
+    /// Dissolve between photos during a slideshow.
+    slideshow_fade: bool,
     include_subfolders: bool,
     /// Record opened photos and folders in the library (off = private).
     remember_photos: bool,
@@ -126,6 +129,7 @@ impl Default for Settings {
             tab: Tab::CameraLens,
             show_filmstrip: true,
             slideshow_secs: 5,
+            slideshow_fade: true,
             include_subfolders: false,
             remember_photos: true,
             library_active: false,
@@ -250,7 +254,11 @@ pub struct SnapInfoApp {
     filter: String,
     focus_filter: bool,
     playing: bool,
+    /// When the current photo appeared (the slideshow countdown starts then).
     last_advance: Instant,
+    /// When the slideshow was last paused, for the brief "Paused" badge.
+    paused_at: Option<Instant>,
+    fade: Option<slideshow::Fade>,
     dialog_open: bool,
     modal: Modal,
     exiftool_available: bool,
@@ -312,6 +320,8 @@ impl SnapInfoApp {
             focus_filter: false,
             playing: false,
             last_advance: Instant::now(),
+            paused_at: None,
+            fade: None,
             dialog_open: false,
             modal: Modal::None,
             exiftool_available,
@@ -640,7 +650,9 @@ impl SnapInfoApp {
             self.current = 0;
             return;
         }
-        self.current = idx.min(self.photos.len() - 1);
+        let idx = idx.min(self.photos.len() - 1);
+        self.prepare_fade(idx);
+        self.current = idx;
         self.last_advance = Instant::now();
         self.scroll_filmstrip = true;
         self.ensure_previews();
@@ -1058,7 +1070,7 @@ impl SnapInfoApp {
             if fullscreen {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             } else if self.playing {
-                self.playing = false;
+                self.toggle_play();
             } else if self.is_busy() {
                 self.cancel_loading();
             }
@@ -1071,6 +1083,7 @@ impl SnapInfoApp {
             return;
         }
         self.playing = !self.playing;
+        self.paused_at = (!self.playing).then(Instant::now);
         self.last_advance = Instant::now();
     }
 
@@ -1093,13 +1106,17 @@ impl SnapInfoApp {
             self.playing = false;
             return;
         }
-        let interval = Duration::from_secs(self.settings.slideshow_secs.max(1) as u64);
-        // Only advance once the current slide has been shown.
+        let interval = self.interval();
+        // The countdown starts once the current photo is on screen, so a
+        // slow load does not cut its time short.
         let shown = !matches!(
             self.photos.get(self.current).map(|p| &p.preview),
-            Some(Slot::Loading)
+            Some(Slot::Loading | Slot::Empty)
         );
-        let elapsed = self.last_advance.elapsed();
+        if !shown {
+            self.last_advance = Instant::now();
+        }
+        let elapsed = self.slide_elapsed();
         if shown && elapsed >= interval {
             self.step(1);
         } else {
@@ -1284,6 +1301,8 @@ impl SnapInfoApp {
                 {
                     self.toggle_play();
                 }
+                ui.checkbox(&mut self.settings.slideshow_fade, "Slideshow Transitions")
+                    .on_hover_text("Dissolve gently from one photo to the next during a slideshow");
                 if ui
                     .add(egui::Button::new("Fullscreen").shortcut_text("F11"))
                     .clicked()
@@ -1664,22 +1683,10 @@ impl SnapInfoApp {
         {
             let p = &self.photos[idx];
             match &p.preview {
-                Slot::Ready { tex, .. } => {
-                    let ppp = ui.ctx().pixels_per_point();
-                    let natural = tex.resolution_vec2() / ppp;
-                    let mut size = fit(natural, rect.size());
-                    if size.x > natural.x {
-                        size = natural;
-                    }
-                    let r = egui::Rect::from_center_size(rect.center(), size);
-                    ui.painter().image(
-                        tex.id(),
-                        r,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
+                Slot::Ready { tex, .. } => slideshow::paint_photo(ui, rect, tex, &mut self.fade),
                 Slot::Loading | Slot::Empty => {
+                    // Not ready: show the loading state, not a late dissolve.
+                    self.fade = None;
                     centered(ui, rect, |ui| {
                         ui.add(egui::Spinner::new().size(36.0));
                         ui.add_space(8.0);
@@ -1734,6 +1741,7 @@ impl SnapInfoApp {
         if many {
             self.nav_arrows(ui, rect);
         }
+        self.slideshow_badge(ui, rect);
     }
 
     /// Large previous/next buttons over the preview edges.
