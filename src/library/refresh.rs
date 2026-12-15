@@ -153,7 +153,12 @@ fn set_missing(lib: &Library, path: &Path, missing: bool) -> rusqlite::Result<()
 /// read is skipped (it may be in use or unreadable); parser bugs are
 /// contained.
 fn index(lib: &mut Library, path: &Path, thumbs: Option<&ThumbCache>) -> rusqlite::Result<bool> {
-    let Ok(data) = crate::source::read(path, MAX_FILE_SIZE, &mut |_, _| true) else {
+    let Ok(data) = crate::source::read(
+        path,
+        MAX_FILE_SIZE,
+        crate::io_gate::Priority::Background,
+        &mut crate::source::quietly,
+    ) else {
         return Ok(false);
     };
     let Some((size, mtime)) = file_stamp(path) else {

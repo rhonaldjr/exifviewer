@@ -102,7 +102,13 @@ fn make((path, size, mtime): &Request, cache: Option<&ThumbCache>) -> Option<ima
     if let Some(img) = cache.and_then(|c| c.get(path, *size, *mtime)) {
         return Some(img);
     }
-    let data = crate::source::read(path, MAX_FILE_SIZE, &mut |_, _| true).ok()?;
+    let data = crate::source::read(
+        path,
+        MAX_FILE_SIZE,
+        crate::io_gate::Priority::Background,
+        &mut crate::source::quietly,
+    )
+    .ok()?;
     let format = FileFormat::detect(&data, path.extension().and_then(|e| e.to_str()));
     let Outcome::Ready(p) = preview::thumbnail(&data, format, CACHE_THUMB_SIZE) else {
         return None;

@@ -6,6 +6,7 @@
 //! on its own and never takes the application down.
 
 use crate::format::FileFormat;
+use crate::io_gate::Priority;
 use crate::library::{
     self,
     thumbs::{CACHE_THUMB_SIZE, ThumbCache},
@@ -13,6 +14,7 @@ use crate::library::{
 use crate::limits::{LoadError, MAX_FILE_SIZE};
 use crate::metadata::{self, Backend, Metadata};
 use crate::preview::{self, Origin, Outcome};
+use crate::source::Status;
 use eframe::egui::{self, ColorImage};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -51,6 +53,10 @@ pub enum PreviewResult {
 /// Messages from the workers to the UI.
 pub enum Event {
     /// Bytes of a file read so far.
+    /// Waiting while the (spinning) disk serves another large read.
+    WaitingForDisk {
+        id: PhotoId,
+    },
     Progress {
         id: PhotoId,
         done: u64,
@@ -119,6 +125,8 @@ struct Job {
     path: PathBuf,
     kind: JobKind,
     generation: u64,
+    /// For the photo on screen: its large reads go first on hard drives.
+    urgent: bool,
 }
 
 struct Shared {
@@ -170,7 +178,8 @@ impl Loader {
         (self.tx.clone(), self.ctx.clone())
     }
 
-    fn push(&self, job: Job, urgent: bool) {
+    fn push(&self, mut job: Job, urgent: bool) {
+        job.urgent = urgent;
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         if urgent {
             q.push_front(job);
@@ -194,6 +203,7 @@ impl Loader {
                 with_preview: current,
             },
             generation: self.generation(),
+            urgent: false,
         };
         self.push(job, current);
     }
@@ -205,6 +215,7 @@ impl Loader {
             path,
             kind: JobKind::Preview,
             generation: self.generation(),
+            urgent: false,
         };
         self.push(job, urgent);
     }
@@ -406,7 +417,12 @@ fn run_job(
     if !current() {
         return Ok(());
     }
-    let data = read_with_progress(&job.path, job.id, send, current)?;
+    let priority = if job.urgent {
+        Priority::Foreground
+    } else {
+        Priority::Background
+    };
+    let data = read_with_progress(&job.path, job.id, priority, send, current)?;
     if !current() {
         return Ok(());
     }
@@ -496,22 +512,35 @@ fn to_color_image(img: &image::RgbaImage) -> ColorImage {
 fn read_with_progress(
     path: &Path,
     id: PhotoId,
+    priority: Priority,
     send: &dyn Fn(Event),
     current: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
     let display = crate::limits::display_path(path);
     let mut last: Option<Instant> = None;
-    let mut progress = |done: u64, total: u64| {
+    let mut waiting = false;
+    let mut progress = |status: Status| {
         if !current() {
             return false;
         }
-        if last.is_none_or(|t| t.elapsed() > Duration::from_millis(40)) {
-            last = Some(Instant::now());
-            send(Event::Progress { id, done, total });
+        match status {
+            Status::WaitingForDisk => {
+                if !waiting {
+                    waiting = true;
+                    send(Event::WaitingForDisk { id });
+                }
+            }
+            Status::Reading { done, total } => {
+                let resumed = std::mem::take(&mut waiting);
+                if resumed || last.is_none_or(|t| t.elapsed() > Duration::from_millis(40)) {
+                    last = Some(Instant::now());
+                    send(Event::Progress { id, done, total });
+                }
+            }
         }
         true
     };
-    crate::source::read(path, MAX_FILE_SIZE, &mut progress).map_err(|e| match e {
+    crate::source::read(path, MAX_FILE_SIZE, priority, &mut progress).map_err(|e| match e {
         LoadError::Io { source, .. } => friendly_io(&display, &source),
         LoadError::NotAFile { .. } => format!("{display} is not a regular file."),
         LoadError::TooLarge { size, limit, .. } => format!(

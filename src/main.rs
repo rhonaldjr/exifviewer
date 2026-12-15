@@ -5,6 +5,7 @@ mod format;
 #[cfg(test)]
 mod fuzz_tests;
 mod install;
+mod io_gate;
 mod library;
 mod limits;
 mod metadata;
@@ -56,7 +57,13 @@ pub fn load_metadata(path: &Path, backend: Backend) -> Result<Metadata, String> 
 
 /// Read the parts of a photo file that metadata and previews need.
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    source::read(path, limits::MAX_FILE_SIZE, &mut |_, _| true).map_err(|e| e.to_string())
+    source::read(
+        path,
+        limits::MAX_FILE_SIZE,
+        io_gate::Priority::Foreground,
+        &mut source::quietly,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Run a parser, turning a panic (a bug triggered by a malformed file) into

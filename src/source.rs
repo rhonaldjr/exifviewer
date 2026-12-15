@@ -14,6 +14,7 @@
 //! is read as well, so the outcome is never worse than reading everything.
 
 use crate::format::FileFormat;
+use crate::io_gate::{Priority, Turn};
 use crate::limits::LoadError;
 use crate::preview::tiff;
 use std::fs::File;
@@ -36,14 +37,38 @@ const CHUNK: usize = 1024 * 1024;
 /// CR3 boxes walked at most before the media data.
 const MAX_BOXES: usize = 64;
 
-/// Progress callback: bytes read so far and bytes that will be read in
-/// total (which grows while planning). Return `false` to cancel.
-pub type Progress<'a> = &'a mut dyn FnMut(u64, u64) -> bool;
+/// Reads of at least this many bytes take turns on spinning disks (see
+/// [`crate::io_gate`]).
+const LARGE_READ: usize = 16 * 1024 * 1024;
+
+/// What a read is doing, for progress display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Bytes read so far, and bytes that will be read in total (which
+    /// grows while planning).
+    Reading { done: u64, total: u64 },
+    /// Waiting while the disk serves another large read.
+    WaitingForDisk,
+}
+
+/// Progress callback; return `false` to cancel.
+pub type Progress<'a> = &'a mut dyn FnMut(Status) -> bool;
+
+/// No progress display and no cancellation.
+pub fn quietly(_: Status) -> bool {
+    true
+}
 
 /// Read `path`, refusing anything that is not a regular file or that is
 /// larger than `limit`. Large RAW files are read sparsely (see the module
-/// documentation); everything else is read whole.
-pub fn read(path: &Path, limit: u64, progress: Progress) -> Result<Vec<u8>, LoadError> {
+/// documentation); everything else is read whole. `priority` decides who
+/// goes first when large reads share a spinning disk.
+pub fn read(
+    path: &Path,
+    limit: u64,
+    priority: Priority,
+    progress: Progress,
+) -> Result<Vec<u8>, LoadError> {
     let display = path.display().to_string();
     let io_err = |source| LoadError::Io {
         path: display.clone(),
@@ -68,7 +93,8 @@ pub fn read(path: &Path, limit: u64, progress: Progress) -> Result<Vec<u8>, Load
     })?;
     let ext = path.extension().and_then(|e| e.to_str());
     let tuning = (meta.len() >= SPARSE_MIN).then_some(Tuning::DEFAULT);
-    match load(&mut file, len, ext, tuning, progress) {
+    let gate = Some((path, priority));
+    match load(&mut file, len, ext, tuning, gate, progress) {
         Ok(buf) => Ok(buf),
         Err(Stop::Cancelled) => Err(LoadError::Cancelled),
         Err(Stop::Io(source)) => Err(LoadError::Io {
@@ -101,10 +127,12 @@ fn load<R: Read + Seek>(
     len: usize,
     ext: Option<&str>,
     tuning: Option<Tuning>,
+    gate: Option<(&Path, Priority)>,
     progress: Progress,
 ) -> Result<Vec<u8>, Stop> {
     let mut reader = Reader {
         file: src,
+        gate,
         buf: vec![0u8; len],
         have: Vec::new(),
         done: 0,
@@ -131,6 +159,8 @@ impl From<std::io::Error> for Stop {
 
 struct Reader<'a, R> {
     file: &'a mut R,
+    /// File path and priority, to take turns on spinning disks.
+    gate: Option<(&'a Path, Priority)>,
     /// Full-length buffer; zero wherever nothing was read.
     buf: Vec<u8>,
     /// Loaded ranges, sorted and non-overlapping.
@@ -218,10 +248,22 @@ impl<R: Read + Seek> Reader<'_, R> {
     /// Read every not yet loaded byte of `range`.
     fn fill(&mut self, range: Range<usize>) -> Result<(), Stop> {
         let gaps = self.missing(range);
-        let total = self.loaded() as u64 + gaps.iter().map(|g| g.len() as u64).sum::<u64>();
-        if !(self.progress)(self.done, total) {
+        let size: usize = gaps.iter().map(|g| g.len()).sum();
+        let total = (self.loaded() + size) as u64;
+        let progress = &mut self.progress;
+        if !progress(Status::Reading {
+            done: self.done,
+            total,
+        }) {
             return Err(Stop::Cancelled);
         }
+        let mut wait = || progress(Status::WaitingForDisk);
+        let mut turn = match self.gate {
+            Some((path, priority)) if size >= LARGE_READ => {
+                Turn::take(path, priority, &mut wait).ok_or(Stop::Cancelled)?
+            }
+            _ => None,
+        };
         for g in gaps {
             self.file.seek(SeekFrom::Start(g.start as u64))?;
             let mut at = g.start;
@@ -230,7 +272,16 @@ impl<R: Read + Seek> Reader<'_, R> {
                 self.file.read_exact(&mut self.buf[at..end])?;
                 self.done += (end - at) as u64;
                 at = end;
-                if !(self.progress)(self.done, total) {
+                let progress = &mut self.progress;
+                if !progress(Status::Reading {
+                    done: self.done,
+                    total,
+                }) {
+                    return Err(Stop::Cancelled);
+                }
+                if let Some(t) = &mut turn
+                    && !t.yield_to_foreground(&mut || progress(Status::WaitingForDisk))
+                {
                     return Err(Stop::Cancelled);
                 }
             }
@@ -335,7 +386,8 @@ pub(crate) fn sparse_copy(data: &[u8], ext: Option<&str>) -> Vec<u8> {
         data.len(),
         ext,
         Some(t),
-        &mut |_, _| true,
+        None,
+        &mut quietly,
     )
     .expect("reading from memory cannot fail");
     assert_eq!(out.len(), data.len());
@@ -371,8 +423,11 @@ mod tests {
             data.len(),
             Some(ext),
             Some(Tuning::DEFAULT),
-            &mut |done, _| {
-                read = done;
+            None,
+            &mut |s| {
+                if let Status::Reading { done, .. } = s {
+                    read = done;
+                }
                 true
             },
         )
@@ -549,7 +604,8 @@ mod tests {
             file.len(),
             None,
             None,
-            &mut |done, _| done < 3 * MB as u64,
+            None,
+            &mut |s| !matches!(s, Status::Reading { done, .. } if done >= 3 * MB as u64),
         );
         assert!(matches!(r, Err(Stop::Cancelled)));
 
@@ -560,14 +616,16 @@ mod tests {
             .unwrap()
             .write_all(&[7u8; 100])
             .unwrap();
-        let all = |_, _| true;
-        assert_eq!(read(&p, 100, &mut { all }).unwrap(), vec![7u8; 100]);
+        assert_eq!(
+            read(&p, 100, Priority::Foreground, &mut quietly).unwrap(),
+            vec![7u8; 100]
+        );
         assert!(matches!(
-            read(&p, 99, &mut { all }),
+            read(&p, 99, Priority::Foreground, &mut quietly),
             Err(LoadError::TooLarge { .. })
         ));
         assert!(matches!(
-            read(&dir, 99, &mut { all }),
+            read(&dir, 99, Priority::Foreground, &mut quietly),
             Err(LoadError::NotAFile { .. }) | Err(LoadError::Io { .. })
         ));
         std::fs::remove_dir_all(&dir).unwrap();

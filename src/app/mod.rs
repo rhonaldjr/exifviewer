@@ -144,6 +144,7 @@ impl Default for Settings {
 #[derive(Debug, Clone, PartialEq)]
 enum Stage {
     Queued,
+    WaitingForDisk,
     Reading { done: u64, total: u64 },
     Analyzing,
     Ready,
@@ -155,12 +156,13 @@ impl Stage {
     fn pending(&self) -> bool {
         matches!(
             self,
-            Stage::Queued | Stage::Reading { .. } | Stage::Analyzing
+            Stage::Queued | Stage::WaitingForDisk | Stage::Reading { .. } | Stage::Analyzing
         )
     }
     fn describe(&self) -> String {
         match self {
             Stage::Queued => "Waiting to load…".into(),
+            Stage::WaitingForDisk => "Waiting for disk…".into(),
             Stage::Reading { done, total } => {
                 format!("Reading {} of {}…", short_size(*done), short_size(*total))
             }
@@ -899,9 +901,19 @@ impl SnapInfoApp {
                 Event::Progress { id, done, total } => {
                     if let Some(p) = self.photo_mut(id) {
                         p.progress = Some((done, total));
-                        if matches!(p.stage, Stage::Queued | Stage::Reading { .. }) {
+                        if matches!(
+                            p.stage,
+                            Stage::Queued | Stage::WaitingForDisk | Stage::Reading { .. }
+                        ) {
                             p.stage = Stage::Reading { done, total };
                         }
+                    }
+                }
+                Event::WaitingForDisk { id } => {
+                    if let Some(p) = self.photo_mut(id)
+                        && matches!(p.stage, Stage::Queued | Stage::Reading { .. })
+                    {
+                        p.stage = Stage::WaitingForDisk;
                     }
                 }
                 Event::Analyzing { id } => {
@@ -1699,6 +1711,10 @@ impl SnapInfoApp {
                         ui.add(egui::Spinner::new().size(36.0));
                         ui.add_space(8.0);
                         match (p.progress, &p.stage) {
+                            (_, Stage::WaitingForDisk) => {
+                                ui.label(format!("Waiting for disk… {}", p.name));
+                                ui.weak("Another large file is being read from this hard drive.");
+                            }
                             (Some((done, total)), _) if total > 8 * 1024 * 1024 => {
                                 ui.label(format!("Reading {}…", p.name));
                                 ui.add(
