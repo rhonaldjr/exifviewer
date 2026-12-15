@@ -4,7 +4,12 @@
 //! Defensive by design: every offset is bounds-checked, IFDs are visited at
 //! most once (loop detection), and the number of IFDs and entries walked is
 //! capped, so a crafted file cannot cause excessive work or out-of-bounds reads.
+//!
+//! The walker can also record every byte range it looks at ([`plan`]). That
+//! tells the file reader which parts of a large RAW file are needed for
+//! metadata and previews, so the rest (the raw sensor data) is never read.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -22,6 +27,8 @@ const TAG_SUB_IFDS: u16 = 0x014A;
 const TAG_JPEG_OFFSET: u16 = 0x0201;
 const TAG_JPEG_LENGTH: u16 = 0x0202;
 const TAG_EXIF_IFD: u16 = 0x8769;
+const TAG_GPS_IFD: u16 = 0x8825;
+const TAG_INTEROP_IFD: u16 = 0xA005;
 const TAG_RW2_JPG_FROM_RAW: u16 = 0x002E;
 const TAG_WIDTH: u16 = 0x0100;
 const TAG_HEIGHT: u16 = 0x0101;
@@ -68,13 +75,62 @@ struct Found {
     rgb: Vec<RgbImageRef>,
 }
 
+/// The file as the walker sees it. When recording, every range read or
+/// referenced is logged: metadata (IFD tables and tag values, which the
+/// EXIF parser reads too) separately from image data (previews, strips).
+struct Bytes<'a> {
+    data: &'a [u8],
+    log: Option<RefCell<Log>>,
+}
+
+#[derive(Default)]
+struct Log {
+    meta: Vec<Range<usize>>,
+    images: Vec<Range<usize>>,
+}
+
+impl<'a> Bytes<'a> {
+    fn plain(data: &'a [u8]) -> Self {
+        Self { data, log: None }
+    }
+    fn recording(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            log: Some(RefCell::default()),
+        }
+    }
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+    /// Read metadata bytes (logged).
+    fn get(&self, r: Range<usize>) -> Option<&'a [u8]> {
+        self.note(r.clone(), false);
+        self.data.get(r)
+    }
+    /// Log a range that will be needed, clipped to the file.
+    fn note(&self, r: Range<usize>, image: bool) {
+        if let Some(log) = &self.log {
+            let r = r.start.min(self.len())..r.end.min(self.len());
+            if r.is_empty() {
+                return;
+            }
+            let mut log = log.borrow_mut();
+            if image {
+                log.images.push(r);
+            } else {
+                log.meta.push(r);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Endian {
     little: bool,
 }
 
 impl Endian {
-    fn u16(self, d: &[u8], at: usize) -> Option<u16> {
+    fn u16(self, d: &Bytes, at: usize) -> Option<u16> {
         let b: [u8; 2] = d.get(at..at.checked_add(2)?)?.try_into().ok()?;
         Some(if self.little {
             u16::from_le_bytes(b)
@@ -82,7 +138,7 @@ impl Endian {
             u16::from_be_bytes(b)
         })
     }
-    fn u32(self, d: &[u8], at: usize) -> Option<u32> {
+    fn u32(self, d: &Bytes, at: usize) -> Option<u32> {
         let b: [u8; 4] = d.get(at..at.checked_add(4)?)?.try_into().ok()?;
         Some(if self.little {
             u32::from_le_bytes(b)
@@ -113,10 +169,12 @@ struct IfdEntry {
 
 impl IfdEntry {
     /// Read the n-th value as an unsigned integer (SHORT, LONG or IFD types).
-    fn uint(&self, e: Endian, d: &[u8], n: usize) -> Option<u32> {
+    fn uint(&self, e: Endian, d: &Bytes, n: usize) -> Option<u32> {
         match self.typ {
-            3 => e.u16(d, self.value_at + n * 2).map(u32::from),
-            4 | 13 => e.u32(d, self.value_at + n * 4),
+            3 => e
+                .u16(d, self.value_at.checked_add(n.checked_mul(2)?)?)
+                .map(u32::from),
+            4 | 13 => e.u32(d, self.value_at.checked_add(n.checked_mul(4)?)?),
             _ => None,
         }
     }
@@ -125,7 +183,7 @@ impl IfdEntry {
 /// Return byte ranges of all JPEG streams referenced from the TIFF structure,
 /// largest first. Each range starts with the JPEG SOI marker.
 pub fn embedded_jpegs(data: &[u8]) -> Vec<Range<usize>> {
-    let mut jpegs = walk(data).jpegs;
+    let mut jpegs = walk(&Bytes::plain(data)).jpegs;
     jpegs.sort_by_key(|r| std::cmp::Reverse(r.len()));
     jpegs.dedup();
     jpegs
@@ -133,12 +191,46 @@ pub fn embedded_jpegs(data: &[u8]) -> Vec<Range<usize>> {
 
 /// Uncompressed 8-bit RGB images in the TIFF structure, largest first.
 pub fn embedded_rgb(data: &[u8]) -> Vec<RgbImageRef> {
-    let mut rgb = walk(data).rgb;
+    let mut rgb = walk(&Bytes::plain(data)).rgb;
     rgb.sort_by_key(|r| std::cmp::Reverse(r.width as u64 * r.height as u64));
     rgb
 }
 
-fn walk(data: &[u8]) -> Found {
+/// What a walk over (possibly partly loaded) file data needs and found.
+pub struct Plan {
+    /// IFD tables and tag values: everything an EXIF parser reads.
+    pub meta: Vec<Range<usize>>,
+    /// Candidate preview images (JPEG streams, RGB strips).
+    pub images: Vec<Range<usize>>,
+    /// Whether a usable preview was found in the data as given.
+    pub has_preview: bool,
+}
+
+/// Walk `data` and record every range the walker and the EXIF parser need.
+///
+/// Bytes that have not been loaded yet must be zero: a zero IFD count or
+/// offset ends that branch of the walk, and its first bytes are recorded,
+/// so walking again after loading them goes one level deeper. Repeating
+/// until nothing new is needed loads exactly the metadata and previews.
+pub fn plan(data: &[u8]) -> Plan {
+    let bytes = Bytes::recording(data);
+    let found = walk(&bytes);
+    let log = bytes.log.map(RefCell::into_inner).unwrap_or_default();
+    Plan {
+        meta: log.meta,
+        images: log.images,
+        has_preview: !found.jpegs.is_empty() || !found.rgb.is_empty(),
+    }
+}
+
+/// End of the last metadata byte (IFD tables and tag values) in a TIFF
+/// file. An EXIF parser only needs `data[..end]`, which for a RAW file is
+/// usually a few MB out of tens or hundreds.
+pub fn metadata_extent(data: &[u8]) -> Option<usize> {
+    plan(data).meta.iter().map(|r| r.end).max()
+}
+
+fn walk(data: &Bytes) -> Found {
     let mut found = Found::default();
     let little = match data.get(0..2) {
         Some(b"II") => true,
@@ -147,6 +239,7 @@ fn walk(data: &[u8]) -> Found {
     };
     let e = Endian { little };
     // Magic number is ignored: ORF ("RO"/"RS") and RW2 ("U") vary it.
+    data.note(0..8, false);
     let Some(first) = e.u32(data, 4) else {
         return found;
     };
@@ -180,6 +273,7 @@ fn walk(data: &[u8]) -> Found {
                     None => continue,
                 }
             };
+            data.note(value_at..value_at.saturating_add(size), false);
             entries.push(IfdEntry {
                 tag,
                 typ,
@@ -224,14 +318,18 @@ fn walk(data: &[u8]) -> Found {
                 }
             }
         }
-        if let Some(p) = first_uint(TAG_EXIF_IFD) {
-            queue.push(p as usize);
+        // Exif, GPS and Interoperability IFDs hold no images, but the EXIF
+        // parser reads them, so a plan must include them.
+        for tag in [TAG_EXIF_IFD, TAG_GPS_IFD, TAG_INTEROP_IFD] {
+            if let Some(p) = first_uint(tag) {
+                queue.push(p as usize);
+            }
         }
     }
     found
 }
 
-fn rgb_image(entries: &[IfdEntry], e: Endian, data: &[u8]) -> Option<RgbImageRef> {
+fn rgb_image(entries: &[IfdEntry], e: Endian, data: &Bytes) -> Option<RgbImageRef> {
     let get = |tag: u16| entries.iter().find(|x| x.tag == tag);
     let first = |tag: u16| get(tag).and_then(|x| x.uint(e, data, 0));
     if first(TAG_COMPRESSION) != Some(1)
@@ -266,20 +364,67 @@ fn rgb_image(entries: &[IfdEntry], e: Endian, data: &[u8]) -> Option<RgbImageRef
         strips.push(off..end);
         total = total.checked_add(len)?;
     }
-    (total >= bytes).then_some(RgbImageRef {
+    if total < bytes {
+        return None;
+    }
+    for s in &strips {
+        data.note(s.clone(), true);
+    }
+    Some(RgbImageRef {
         width,
         height,
         strips,
     })
 }
 
-fn push_jpeg(found: &mut Vec<Range<usize>>, data: &[u8], off: usize, len: usize) {
+fn push_jpeg(found: &mut Vec<Range<usize>>, data: &Bytes, off: usize, len: usize) {
     let Some(end) = off.checked_add(len) else {
         return;
     };
-    if len > 4 && end <= data.len() && data[off..].starts_with(b"\xFF\xD8") {
-        found.push(off..end);
+    if len <= 4 || end > data.len() {
+        return;
     }
+    // The stream's head tells whether it is a preview at all; it is needed
+    // whether or not it is loaded yet, as the checks only pass once it is.
+    let head = off..end.min(off + JPEG_HEAD);
+    data.note(head.clone(), true);
+    let head = &data.data[head];
+    if !head.starts_with(b"\xFF\xD8") || jpeg_frame(head) == Some(Frame::Unsupported) {
+        return;
+    }
+    data.note(off..end, true);
+    found.push(off..end);
+}
+
+/// Bytes of a JPEG stream inspected to find its frame type.
+const JPEG_HEAD: usize = 64 * 1024;
+
+#[derive(Debug, PartialEq)]
+enum Frame {
+    /// Baseline or progressive: decodable.
+    Supported,
+    /// Lossless, hierarchical or arithmetic-coded: raw sensor data in many
+    /// RAW files (e.g. CR2), which image decoders cannot show.
+    Unsupported,
+}
+
+/// Frame type of a JPEG stream from its first segments, if found there.
+fn jpeg_frame(head: &[u8]) -> Option<Frame> {
+    let mut pos = 2usize;
+    for _ in 0..64 {
+        let m = head.get(pos..pos + 4)?;
+        if m[0] != 0xFF {
+            return None;
+        }
+        match m[1] {
+            0xC0..=0xC2 => return Some(Frame::Supported),
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return Some(Frame::Unsupported),
+            0xDA | 0xD9 => return None,
+            _ => {}
+        }
+        pos = pos.checked_add(2 + u16::from_be_bytes([m[2], m[3]]) as usize)?;
+    }
+    None
 }
 
 #[cfg(test)]

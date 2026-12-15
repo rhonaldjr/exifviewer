@@ -10,13 +10,11 @@ use crate::library::{
     self,
     thumbs::{CACHE_THUMB_SIZE, ThumbCache},
 };
-use crate::limits::MAX_FILE_SIZE;
+use crate::limits::{LoadError, MAX_FILE_SIZE};
 use crate::metadata::{self, Backend, Metadata};
 use crate::preview::{self, Origin, Outcome};
 use eframe::egui::{self, ColorImage};
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -501,51 +499,29 @@ fn read_with_progress(
     send: &dyn Fn(Event),
     current: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
-    const CHUNK: usize = 1024 * 1024;
     let display = crate::limits::display_path(path);
-    let file = File::open(path).map_err(|e| friendly_io(&display, &e))?;
-    let meta = file.metadata().map_err(|e| friendly_io(&display, &e))?;
-    if !meta.is_file() {
-        return Err(format!("{display} is not a regular file."));
-    }
-    let total = meta.len();
-    if total > MAX_FILE_SIZE {
-        return Err(format!(
+    let mut last: Option<Instant> = None;
+    let mut progress = |done: u64, total: u64| {
+        if !current() {
+            return false;
+        }
+        if last.is_none_or(|t| t.elapsed() > Duration::from_millis(40)) {
+            last = Some(Instant::now());
+            send(Event::Progress { id, done, total });
+        }
+        true
+    };
+    crate::source::read(path, MAX_FILE_SIZE, &mut progress).map_err(|e| match e {
+        LoadError::Io { source, .. } => friendly_io(&display, &source),
+        LoadError::NotAFile { .. } => format!("{display} is not a regular file."),
+        LoadError::TooLarge { size, limit, .. } => format!(
             "This file is {}, larger than the {} SnapInfo opens. \
              The limit protects your system from runaway memory use.",
-            metadata::human_size(total),
-            metadata::human_size(MAX_FILE_SIZE)
-        ));
-    }
-    let mut buf = Vec::with_capacity(total as usize);
-    let mut reader = file.take(MAX_FILE_SIZE + 1);
-    let mut chunk = vec![0u8; CHUNK];
-    let mut last = Instant::now();
-    send(Event::Progress { id, done: 0, total });
-    loop {
-        if !current() {
-            return Err("Cancelled".into());
-        }
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|e| friendly_io(&display, &e))?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.len() as u64 > MAX_FILE_SIZE {
-            return Err("The file grew beyond the size limit while being read.".into());
-        }
-        if last.elapsed() > Duration::from_millis(40) {
-            last = Instant::now();
-            send(Event::Progress {
-                id,
-                done: buf.len() as u64,
-                total,
-            });
-        }
-    }
-    Ok(buf)
+            metadata::human_size(size),
+            metadata::human_size(limit)
+        ),
+        LoadError::Cancelled => "Cancelled".into(),
+    })
 }
 
 fn friendly_io(path: &str, e: &std::io::Error) -> String {

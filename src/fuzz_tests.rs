@@ -4,7 +4,8 @@
 //! Valid samples of each supported container are built in memory, then
 //! mutated deterministically (bit flips, "interesting" values written over
 //! offsets and counts, truncation, splicing). Each mutant goes through
-//! format detection, both metadata parsers and preview/thumbnail extraction.
+//! format detection, both metadata parsers, preview/thumbnail extraction
+//! and the sparse file reader.
 //! A fixed PRNG seed keeps failures reproducible. For a longer run:
 //! `SNAPINFO_FUZZ_ITERATIONS=30000 SNAPINFO_FUZZ_SEED=7 cargo test --release fuzz`.
 
@@ -206,6 +207,14 @@ fn exercise(name: &str, format: FileFormat, data: &[u8]) {
             let _ = rgb.pixels(data);
         }
         let _ = metadata::read_native(Path::new("x.bin"), data);
+        // The sparse reader plans from the same hostile structures; the
+        // parsers must also cope with what it leaves unread (zeros).
+        for ext in ["raf", "nef", "cr3"] {
+            let sparse = crate::source::sparse_copy(data, Some(ext));
+            let fmt = FileFormat::detect(&sparse, Some(ext));
+            let _ = metadata::native::read(&sparse, fmt);
+            let _ = preview::generate(&sparse, fmt, 64);
+        }
     }
     // Inputs are a few KB; anything slow means a loop or size cap failed.
     assert!(

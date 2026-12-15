@@ -8,7 +8,7 @@
 use super::thumbs::{CACHE_THUMB_SIZE, ThumbCache};
 use super::{Library, PhotoRecord, file_stamp, path_str};
 use crate::format::{FileFormat, is_supported};
-use crate::limits::{MAX_FILE_SIZE, read_file_limited};
+use crate::limits::MAX_FILE_SIZE;
 use crate::{metadata, preview};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
@@ -153,7 +153,7 @@ fn set_missing(lib: &Library, path: &Path, missing: bool) -> rusqlite::Result<()
 /// read is skipped (it may be in use or unreadable); parser bugs are
 /// contained.
 fn index(lib: &mut Library, path: &Path, thumbs: Option<&ThumbCache>) -> rusqlite::Result<bool> {
-    let Ok(data) = read_file_limited(path, MAX_FILE_SIZE) else {
+    let Ok(data) = crate::source::read(path, MAX_FILE_SIZE, &mut |_, _| true) else {
         return Ok(false);
     };
     let Some((size, mtime)) = file_stamp(path) else {

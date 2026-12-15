@@ -8,7 +8,7 @@
 use super::loader::Event;
 use crate::format::FileFormat;
 use crate::library::thumbs::{CACHE_THUMB_SIZE, ThumbCache};
-use crate::limits::{MAX_FILE_SIZE, read_file_limited};
+use crate::limits::MAX_FILE_SIZE;
 use crate::preview::{self, Outcome};
 use eframe::egui::{self, ColorImage};
 use std::path::PathBuf;
@@ -102,7 +102,7 @@ fn make((path, size, mtime): &Request, cache: Option<&ThumbCache>) -> Option<ima
     if let Some(img) = cache.and_then(|c| c.get(path, *size, *mtime)) {
         return Some(img);
     }
-    let data = read_file_limited(path, MAX_FILE_SIZE).ok()?;
+    let data = crate::source::read(path, MAX_FILE_SIZE, &mut |_, _| true).ok()?;
     let format = FileFormat::detect(&data, path.extension().and_then(|e| e.to_str()));
     let Outcome::Ready(p) = preview::thumbnail(&data, format, CACHE_THUMB_SIZE) else {
         return None;

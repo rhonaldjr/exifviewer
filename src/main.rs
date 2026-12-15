@@ -10,6 +10,7 @@ mod limits;
 mod metadata;
 mod paths;
 mod preview;
+mod source;
 
 use clap::Parser;
 use metadata::{Backend, Group, Metadata};
@@ -49,8 +50,13 @@ struct Cli {
 
 /// Load a file and read its metadata.
 pub fn load_metadata(path: &Path, backend: Backend) -> Result<Metadata, String> {
-    let data = limits::read_file_limited(path, limits::MAX_FILE_SIZE).map_err(|e| e.to_string())?;
+    let data = read_file(path)?;
     contain(|| metadata::read(path, &data, backend))
+}
+
+/// Read the parts of a photo file that metadata and previews need.
+fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+    source::read(path, limits::MAX_FILE_SIZE, &mut |_, _| true).map_err(|e| e.to_string())
 }
 
 /// Run a parser, turning a panic (a bug triggered by a malformed file) into
@@ -127,8 +133,7 @@ fn run_cli(cli: &Cli) -> ExitCode {
 
 /// Write the preview of `input` to `out` as PNG (debugging aid).
 fn export_preview(input: &Path, out: &Path) -> Result<(), String> {
-    let data =
-        limits::read_file_limited(input, limits::MAX_FILE_SIZE).map_err(|e| e.to_string())?;
+    let data = read_file(input)?;
     let format = format::FileFormat::detect(&data, input.extension().and_then(|e| e.to_str()));
     match contain(|| preview::generate(&data, format, 2560))? {
         preview::Outcome::Ready(p) => {

@@ -1,7 +1,5 @@
 //! Resource limits applied to untrusted input files.
 
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
 /// Largest file SnapInfo will load. Camera RAW files are typically
@@ -24,39 +22,8 @@ pub enum LoadError {
     TooLarge { path: String, size: u64, limit: u64 },
     #[error("{path}: not a regular file")]
     NotAFile { path: String },
-}
-
-/// Read a whole file into memory, refusing anything that is not a regular
-/// file or that exceeds `limit` bytes. The limit is enforced while reading
-/// too, so a file that grows after the size check cannot bypass it.
-pub fn read_file_limited(path: &Path, limit: u64) -> Result<Vec<u8>, LoadError> {
-    let display = path.display().to_string();
-    let io_err = |source| LoadError::Io {
-        path: display.clone(),
-        source,
-    };
-    let file = File::open(path).map_err(io_err)?;
-    let meta = file.metadata().map_err(io_err)?;
-    if !meta.is_file() {
-        return Err(LoadError::NotAFile { path: display });
-    }
-    if meta.len() > limit {
-        return Err(LoadError::TooLarge {
-            path: display,
-            size: meta.len(),
-            limit,
-        });
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.take(limit + 1).read_to_end(&mut buf).map_err(io_err)?;
-    if buf.len() as u64 > limit {
-        return Err(LoadError::TooLarge {
-            path: display,
-            size: buf.len() as u64,
-            limit,
-        });
-    }
-    Ok(buf)
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Make untrusted text safe to show in the GUI or print to a terminal.
@@ -103,28 +70,6 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn enforces_size_limit() {
-        let dir = std::env::temp_dir().join(format!("snapinfo-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("f.bin");
-        std::fs::File::create(&p)
-            .unwrap()
-            .write_all(&[0u8; 100])
-            .unwrap();
-        assert_eq!(read_file_limited(&p, 100).unwrap().len(), 100);
-        assert!(matches!(
-            read_file_limited(&p, 99),
-            Err(LoadError::TooLarge { .. })
-        ));
-        assert!(matches!(
-            read_file_limited(&dir, 99),
-            Err(LoadError::NotAFile { .. }) | Err(LoadError::Io { .. })
-        ));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 
     #[test]
     fn truncates_on_char_boundary() {
