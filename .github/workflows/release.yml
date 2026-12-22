@@ -108,7 +108,7 @@ jobs:
           dpkg-deb --info dist/out/*.deb >/dev/null
           ls -la dist/out
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: snapinfo-${{ matrix.arch }}
           path: dist/out/*
